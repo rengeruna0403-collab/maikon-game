@@ -6302,7 +6302,8 @@ const _APT_WALK = {
   // W,H=1コマの画素数 / PERSON=人物の高さ(画素) / SOLE=靴底の下端(コマ上端からの画素) / CX=体の基準点x / ORDER=再生順 / DT=1コマの秒数 / FIXED=年齢による減速(60歳以上は2/3)を適用せず、標準速度・DTのまま固定
   HD:{
     'resident_01_navy_hoodie':{ base:'resident_01_navy_hoodie_hd', W:366, H:623, PERSON:600, SOLE:615, CX:183, ORDER:['idle','walk2','walk1'], DT:0.22, FIXED:true },
-    'resident_02_bob_lavender':{ base:'resident_02_cardigan_skirt', W:724, H:725, PERSON:636, SOLE:686, CX:380, ORDER:['idle','walk2','walk1'], DT:0.22, FIXED:true }   // 住民02(中年女性): 素材は加工せず724×725のまま使う
+    'resident_02_bob_lavender':{ base:'resident_02_cardigan_skirt', W:724, H:725, PERSON:636, SOLE:686, CX:380, ORDER:['idle','walk2','walk1'], DT:0.22, FIXED:true },   // 住民02(中年女性): 素材は加工せず724×725のまま使う
+    'resident_03_glasses_suit':{ base:'resident_03_suit_glasses', W:724, H:725, PERSON:646, SOLE:687, CX:343, ORDER:['idle','walk2','walk1'], DT:0.22, FIXED:true }   // 住民03(青年男性・スーツ): 同上
   }
 };
 // 文字列→32bit符号なし整数(FNV-1a)。毎回同じ値を返す(保存不要で「同じ住民=同じ外見」にするため)
