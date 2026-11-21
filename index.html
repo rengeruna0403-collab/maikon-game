@@ -227,6 +227,25 @@ body{font-family:'Noto Sans JP',sans-serif;background:var(--bg);color:var(--text
 .apt3f{position:relative;width:100%;aspect-ratio:340/230;overflow:hidden;border-radius:10px;margin-bottom:12px;background:#d6e8ee;container-type:inline-size}
 .apt3f i{position:absolute;display:block}
 .apt3f-t{position:absolute;display:flex;align-items:center;justify-content:center;white-space:nowrap;font-weight:400;line-height:1}
+/* 住民歩行(桜橋ハイツ外観): 位置は外観の % 座標。移動と歩行コマの切替は CSS のみ(変数 --aw-x0/--aw-x1 は左位置の始点/終点, --aw-t は移動秒数, --aw-p は2コマ1周の秒数) */
+.apt3f-w{position:absolute;pointer-events:none;animation:aptWalkMove var(--aw-t,8s) linear forwards}
+.apt3f-w .aw-in{position:absolute;left:0;top:0;width:100%;height:100%;animation:aptWalkIn .6s ease-out both}
+.apt3f-w img{position:absolute;left:0;top:0;width:100%;height:100%;display:block;image-rendering:pixelated;animation-duration:var(--aw-p,.56s);animation-iteration-count:infinite;animation-timing-function:steps(1,end);user-select:none;-webkit-user-drag:none}
+.apt3f-w.aw-r img{transform:scaleX(-1)}
+.apt3f-w .aw-f1{animation-name:aptWalkF1}
+.apt3f-w .aw-f2{animation-name:aptWalkF2}
+@keyframes aptWalkMove{from{left:var(--aw-x0)}to{left:var(--aw-x1)}}
+@keyframes aptWalkIn{from{opacity:0;transform:translateY(-5%)}to{opacity:1;transform:none}}
+@keyframes aptWalkF1{0%{visibility:visible}50%{visibility:hidden}100%{visibility:visible}}
+@keyframes aptWalkF2{0%{visibility:hidden}50%{visibility:visible}100%{visibility:hidden}}
+/* 高解像度(366×623・3コマ)の住民: 1周を3等分し、1コマずつ順に表示。縮小表示のため滑らかに描く(ニアレストだと目や輪郭が欠ける) */
+.apt3f-w.aw-hd img{image-rendering:auto}
+.apt3f-w .aw-h1{animation-name:aptWalkH1}
+.apt3f-w .aw-h2{animation-name:aptWalkH2}
+.apt3f-w .aw-h3{animation-name:aptWalkH3}
+@keyframes aptWalkH1{0%{visibility:visible}33.333%{visibility:hidden}100%{visibility:hidden}}
+@keyframes aptWalkH2{0%{visibility:hidden}33.333%{visibility:visible}66.667%{visibility:hidden}100%{visibility:hidden}}
+@keyframes aptWalkH3{0%{visibility:hidden}66.667%{visibility:visible}100%{visibility:hidden}}
 .scene-char{position:absolute;font-size:20px;bottom:4px;animation-fill-mode:forwards}
 .day-flash-overlay{position:fixed;inset:0;z-index:500;display:flex;align-items:center;justify-content:center;pointer-events:none;animation:dayFlash .8s ease forwards}
 @keyframes buyPop{0%{opacity:0;transform:translateY(0)}15%{opacity:1}70%{opacity:1}100%{opacity:0;transform:translateY(-22px)}}
@@ -6268,6 +6287,63 @@ function _aptRoomsBySlot(b){
   return _APT3F_SLOTS.map((s,i) => allNums ? byNum[s.num] : b.rooms[i]);
 }
 
+// ── 住民歩行(桜橋ハイツ外観・3階建てのみ): 入居中の住民が共用玄関から出て、歩道を左右どちらかへ歩く ──
+// 発生条件は旧外観の「入居者がたまに廊下を歩く」を踏襲(日付ハッシュ(日×3+月)が5の倍数=20%の日・DEV_MODEでは出さない・描画のたびに1回歩く)。
+// 描画のみ: 状態・乱数・保存には触れない(同じ日・同じ入居者なら毎回同じ人が歩く)。人物は入居者のうち1人(世帯は代表者1人分)。
+const _APT_WALK = {
+  P:32, FEET:205, DOORX:255,            // 人物の高さ(基準単位=外観340幅に対する値)・靴底の下端y(歩道は202〜207)・共用玄関の扉の中心x
+  SPEED:45, STEP:0.28, SLOW:2/3,        // 標準速度(基準単位/秒)・歩行コマの切替間隔(秒)・高齢者の倍率(速度とコマ切替の両方に適用)
+  AGE_SLOW:60,                          // この年齢以上は SLOW
+  DIR:'assets/miniature/chars/residents/walk/',
+  GENERIC:['resident_01_navy_hoodie','resident_02_bob_lavender','resident_03_glasses_suit','resident_04_scarf_cardigan',
+           'resident_05_elderly_cane','resident_06_cap_jacket','resident_07_bandana_apron','resident_08_headphones'],
+  TANAKA:'tanaka_kazuo',                // 田中和夫(isCharacter==='tanaka')専用
+  // 高解像度素材の住民(登録した住民だけ専用の寸法・コマ順・コマ時間。未登録は従来の60×72・walk1/walk2の2コマ)
+  // W,H=1コマの画素数 / PERSON=人物の高さ(画素) / SOLE=靴底の下端(コマ上端からの画素) / CX=体の基準点x / ORDER=再生順 / DT=1コマの秒数 / FIXED=年齢による減速(60歳以上は2/3)を適用せず、標準速度・DTのまま固定
+  HD:{
+    'resident_01_navy_hoodie':{ base:'resident_01_navy_hoodie_hd', W:366, H:623, PERSON:600, SOLE:615, CX:183, ORDER:['idle','walk2','walk1'], DT:0.22, FIXED:true }
+  }
+};
+// 文字列→32bit符号なし整数(FNV-1a)。毎回同じ値を返す(保存不要で「同じ住民=同じ外見」にするため)
+function _aptHash(s){ s=String(s==null?'':s); let h=2166136261; for(let i=0;i<s.length;i++){ h^=s.charCodeAt(i); h=Math.imul(h,16777619); } return h>>>0; }
+// 住民→画像。田中和夫は専用、その他は名前のハッシュで汎用8種から(名前・年齢などから性別は推測しない)
+function _aptWalkerSprite(t){
+  if(t && t.isCharacter==='tanaka') return _APT_WALK.TANAKA;
+  return _APT_WALK.GENERIC[_aptHash(t && t.name) % _APT_WALK.GENERIC.length];
+}
+// 今日歩く住民の決定(null=歩かない)。条件: DEV_MODEでない・表示中の建物に入居者がいる・日付ハッシュが5の倍数
+function _aptWalkerPick(b){
+  if(DEV_MODE) return null;
+  const occ=(b.rooms||[]).filter(r=>r && r.tenant);
+  if(!occ.length) return null;
+  if(((G.day||1)*3+(G.month||1)) % 5 !== 0) return null;
+  const seed=_aptHash((G.year||1)+'-'+(G.month||1)+'-'+(G.day||1));
+  const room=occ[seed % occ.length], t=room.tenant;
+  const age=Number(t.age);
+  const sprite=_aptWalkerSprite(t), hd=_APT_WALK.HD[sprite];
+  const slow=!(hd && hd.FIXED) && ((t.isCharacter==='tanaka') || (Number.isFinite(age) && age>=_APT_WALK.AGE_SLOW));   // FIXED の住民は年齢に関わらず標準速度
+  return { room:room, tenant:t, sprite:sprite, slow:slow, right:!!((seed>>>8)&1) };
+}
+// 歩行要素のHTML(歩かない日は空文字)。足元は歩道に合わせ、素材は左向きなので右へ歩くときだけ反転する
+// 素材は既存の60×72・2コマ(walk1/walk2を交互)が基本。_APT_WALK.HD に登録した住民だけ、専用の寸法・コマ順・コマ時間で動く(住民ごとの移動・速度・位置の計算は共通)
+function _aptWalkerHtml(b){
+  const w=_aptWalkerPick(b); if(!w) return '';
+  const A=_APT_WALK, hd=A.HD[w.sprite];
+  const S=hd||{ base:w.sprite, W:60, H:72, PERSON:61, SOLE:66, CX:30, ORDER:['walk1','walk2'], DT:A.STEP };
+  const k=A.P/S.PERSON, fw=S.W*k, fh=S.H*k;                             // 素材(人物高=PERSON画素)を人物の高さ P に拡大
+  const cx=w.right ? S.W-S.CX : S.CX;                                    // 右向きは画像を反転するので、体の基準点も左右反転する
+  const x0=A.DOORX-cx*k, x1=w.right ? 341 : -fw-1;                       // 共用玄関の中心から、外観の右端/左端の外まで
+  const slowK=w.slow?A.SLOW:1, speed=A.SPEED*slowK, step=S.DT/slowK;     // 高齢者は移動もコマ切替も 2/3
+  const dur=Math.abs(x1-x0)/speed;
+  const top=(A.FEET-S.SOLE*k);                                           // 靴底の下端を歩道に合わせる
+  const p=(v,d)=>(v/d).toFixed(3);
+  const st='left:'+p(x0,3.4)+'%;top:'+p(top,2.3)+'%;width:'+p(fw,3.4)+'%;height:'+p(fh,2.3)+'%;'
+    +'--aw-x0:'+p(x0,3.4)+'%;--aw-x1:'+p(x1,3.4)+'%;--aw-t:'+dur.toFixed(2)+'s;--aw-p:'+(step*S.ORDER.length).toFixed(3)+'s';
+  const imgs=S.ORDER.map((f,i)=>'<img class="'+(hd?'aw-h':'aw-f')+(i+1)+'" src="'+A.DIR+S.base+'_'+f+'.png" alt="" draggable="false">').join('');
+  return '<div class="apt3f-w'+(w.right?' aw-r':'')+(hd?' aw-hd':'')+'" aria-hidden="true" data-room="'+String(w.room.num).replace(/[^0-9A-Za-z_-]/g,'')+'" data-sprite="'+w.sprite+'" data-slow="'+(w.slow?1:0)+'" style="'+st+'">'
+    +'<div class="aw-in">'+imgs+'</div></div>';
+}
+
 function _renderAptFacade3F(b){
   const nm = String(b.name || '');
   const cr='#f5ead0', woodM='#8c6030', wood='#a87840', woodD='#6a4820', woodX='#5f3f1e', roof='#7a5228';
@@ -6375,7 +6451,7 @@ function _renderAptFacade3F(b){
     deckFront(s.num, s.x, s.T0, state==='occ');      // 洗濯物(入居中・手すりより手前の物干し設備)
   });
   const label = nm.replace(/[&<>"]/g,'') + ' 外観（3階建て・1階に舞昆茶屋と共用入口）入居' + cnt.occ + '室・募集中' + cnt.seek + '室・空室' + cnt.vac + '室';
-  return '<div class="apt3f" role="img" aria-label="'+label+'">'+c.top+h+c.bottom+'</div>';
+  return '<div class="apt3f" role="img" aria-label="'+label+'">'+c.top+h+c.bottom+_aptWalkerHtml(b)+'</div>';
 }
 
 function _renderAptFacade(b){
