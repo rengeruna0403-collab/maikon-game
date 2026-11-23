@@ -236,6 +236,8 @@ body{font-family:'Noto Sans JP',sans-serif;background:var(--bg);color:var(--text
 .apt3f-w .aw-f2{animation-name:aptWalkF2}
 @keyframes aptWalkMove{from{left:var(--aw-x0)}to{left:var(--aw-x1)}}
 @keyframes aptWalkIn{from{opacity:0;transform:translateY(-5%)}to{opacity:1;transform:none}}
+.apt3f-w.aw-back .aw-in{animation:aptWalkOut var(--aw-of,.45s) ease-in var(--aw-od,0s) both}
+@keyframes aptWalkOut{from{opacity:1;transform:none}to{opacity:0;transform:translateY(-5%)}}
 @keyframes aptWalkF1{0%{visibility:visible}50%{visibility:hidden}100%{visibility:visible}}
 @keyframes aptWalkF2{0%{visibility:hidden}50%{visibility:visible}100%{visibility:hidden}}
 /* 高解像度(366×623・3コマ)の住民: 1周を3等分し、1コマずつ順に表示。縮小表示のため滑らかに描く(ニアレストだと目や輪郭が欠ける) */
@@ -6298,6 +6300,7 @@ const _APT_WALK = {
   SPEED:45, STEP:0.28, SLOW:2/3,        // 標準速度(基準単位/秒)・歩行コマの切替間隔(秒)・高齢者の倍率(速度とコマ切替の両方に適用)
   AGE_SLOW:60,                          // この年齢以上は SLOW
   WAIT_MAX:10000,                       // 画像の読み込みを待つ上限(ms)。超えたら読み込み途中でも歩き始める(永久に待たない)
+  BACK_P:0.5, BACK_FADE:0.45,           // 帰宅(画面端→玄関)になる確率 / 玄関に着くまでの最後のフェードアウト秒数
   FIRST_MS:1000, GAP_MIN:1000, GAP_MAX:3000,   // 継続歩行: 物件タブを開いてから最初の登場まで / 退場から次の登場までの待ち(ms, GAP_MIN〜GAP_MAX)
   DIR:'assets/miniature/chars/residents/walk/',
   GENERIC:['resident_01_navy_hoodie','resident_02_bob_lavender','resident_03_glasses_suit','resident_04_scarf_cardigan',
@@ -6306,6 +6309,9 @@ const _APT_WALK = {
   AGE_PAIRS:[ {to:39,idx:[2,3]}, {to:59,idx:[0,1]}, {to:Infinity,idx:[4,5]} ],
   AGE_UNKNOWN:[0,1,2,3,4,5],            // 年齢が欠損・不正(数値でない・負)のときの候補: 子供を除く6種から名前ハッシュで選ぶ
   TANAKA:'tanaka_kazuo',                // 田中和夫(isCharacter==='tanaka')専用
+  // 初期入居者5名の外見(ゲーム制作上の明示指定・名前から性別を推測する処理ではない)。名前→画像。入居者の増減では変わらない。ここに無い住民は年齢帯別ハッシュ(AGE_PAIRS)
+  LOOK:{ '金本恵子':'resident_05_elderly_cane', '山田家族':'resident_04_scarf_cardigan', '松本翼':'resident_03_glasses_suit',
+         '石田夫婦':'resident_06_cap_jacket', '川上健一':'resident_03_glasses_suit' },
   // 高解像度素材の住民(登録した住民だけ専用の寸法・コマ順・コマ時間。未登録は従来の60×72・walk1/walk2の2コマ)
   // W,H=1コマの画素数 / PERSON=人物の高さ(画素) / SOLE=靴底の下端(コマ上端からの画素) / CX=体の基準点x / ORDER=再生順 / DT=1コマの秒数 / FIXED=年齢による減速(60歳以上は2/3)を適用せず、標準速度・DTのまま固定
   HD:{
@@ -6322,28 +6328,35 @@ const _APT_WALK = {
 };
 // 文字列→32bit符号なし整数(FNV-1a)。毎回同じ値を返す(保存不要で「同じ住民=同じ外見」にするため)
 function _aptHash(s){ s=String(s==null?'':s); let h=2166136261; for(let i=0;i<s.length;i++){ h^=s.charCodeAt(i); h=Math.imul(h,16777619); } return h>>>0; }
-// 住民→画像。田中和夫は専用。その他は年齢帯ごとの2種から名前のハッシュで選ぶ(性別は推測しない・年齢が不正なら子供を除く6種から選ぶ)
+// 住民→画像。田中和夫は専用。LOOK に指定がある住民(初期入居者5名)はその画像。その他は年齢帯ごとの2種から名前のハッシュで選ぶ(性別は推測しない・年齢が不正なら子供を除く6種から選ぶ)
 function _aptWalkerSprite(t){
   if(t && t.isCharacter==='tanaka') return _APT_WALK.TANAKA;
-  const A=_APT_WALK, age=(t && t.age!=null && t.age!=='') ? Number(t.age) : NaN;
+  const A=_APT_WALK;
+  if(t && t.name!=null && Object.prototype.hasOwnProperty.call(A.LOOK,t.name)) return A.LOOK[t.name];
+  const age=(t && t.age!=null && t.age!=='') ? Number(t.age) : NaN;
   const band=(Number.isFinite(age) && age>=0) ? A.AGE_PAIRS.find(b=>age<=b.to) : null;
   const idx=band ? band.idx : A.AGE_UNKNOWN;
   return A.GENERIC[ idx[_aptHash(t && t.name) % idx.length] ];
 }
-// 次に歩く住民の決定(null=歩かない)。条件: DEV_MODEでない・表示中の建物に入居者がいる。入居中の住民からランダムに1人・向きもランダム。
-// prevKey=直前に歩いた住民のキー: 2人以上いるときは同じ人が続けて出ないようにする。描画のみ: 状態・保存には触れない
-function _aptWalkerPick(b, prevKey){
+// 次に歩く住民の決定(null=歩かない)。条件: DEV_MODEでない・表示中の建物に入居者がいる。入居中の住民からランダムに1人。
+// 外出(玄関→画面端)か帰宅(画面端→玄関)か・画面の左右もランダム。prev={key,sprite}=直前に歩いた住民と画像:
+// 同じ住民を続けて出さない(2人以上のとき)。可能なら同じ画像も続けて出さない(候補が無ければ画像だけ許す)。描画のみ: 状態・保存には触れない
+function _aptWalkerPick(b, prev){
   if(DEV_MODE) return null;
   const occ=(b.rooms||[]).filter(r=>r && r.tenant);
   if(!occ.length) return null;
   const keyOf=r=>String(r.num)+'|'+String(r.tenant.name);
-  let pool=occ;
-  if(occ.length>1 && prevKey!=null){ const o=occ.filter(r=>keyOf(r)!==prevKey); if(o.length) pool=o; }
-  const room=pool[Math.floor(Math.random()*pool.length)], t=room.tenant;
-  const age=Number(t.age);
-  const sprite=_aptWalkerSprite(t), hd=_APT_WALK.HD[sprite];
+  const cand=occ.map(r=>({room:r, key:keyOf(r), sprite:_aptWalkerSprite(r.tenant)}));
+  let pool=cand;
+  if(prev){
+    const diffKey=cand.filter(c=>c.key!==prev.key), diffBoth=diffKey.filter(c=>c.sprite!==prev.sprite);
+    pool = diffBoth.length ? diffBoth : (diffKey.length ? diffKey : cand);
+  }
+  const c=pool[Math.floor(Math.random()*pool.length)], room=c.room, t=room.tenant, sprite=c.sprite;
+  const age=Number(t.age), hd=_APT_WALK.HD[sprite];
   const slow=(hd && hd.ELDER) || (!(hd && hd.FIXED) && ((t.isCharacter==='tanaka') || (Number.isFinite(age) && age>=_APT_WALK.AGE_SLOW)));   // FIXED の住民は年齢に関わらず標準速度
-  return { room:room, tenant:t, sprite:sprite, slow:slow, right:Math.random()<0.5, key:keyOf(room) };
+  const back=Math.random()<_APT_WALK.BACK_P, side=Math.random()<0.5;     // side=true: 画面の右端を使う
+  return { room:room, tenant:t, sprite:sprite, slow:slow, back:back, right:back ? !side : side, key:c.key };   // right=歩く向き(帰宅は端→玄関なので端と逆向き)
 }
 // 歩行要素のHTML(w=_aptWalkerPick の結果)。足元は歩道に合わせ、素材は左向きなので右へ歩くときだけ反転する
 // 素材は既存の60×72・2コマ(walk1/walk2を交互)が基本。_APT_WALK.HD に登録した住民だけ、専用の寸法・コマ順・コマ時間で動く(住民ごとの移動・速度・位置の計算は共通)
@@ -6353,15 +6366,17 @@ function _aptWalkerHtml(w){
   const S=hd||{ base:w.sprite, W:60, H:72, PERSON:61, SOLE:66, CX:30, ORDER:['walk1','walk2'], DT:A.STEP };
   const k=A.P/S.PERSON, fw=S.W*k, fh=S.H*k;                             // 素材(人物高=PERSON画素)を人物の高さ P に拡大
   const cx=w.right ? S.W-S.CX : S.CX;                                    // 右向きは画像を反転するので、体の基準点も左右反転する
-  const x0=A.DOORX-cx*k, x1=w.right ? 341 : -fw-1;                       // 共用玄関の中心から、外観の右端/左端の外まで
+  const doorX=A.DOORX-cx*k, edgeX=(w.back ? !w.right : w.right) ? 341 : -fw-1;   // 共用玄関の中心 / 外観の右端・左端の外
+  const x0=w.back ? edgeX : doorX, x1=w.back ? doorX : edgeX;            // 外出=玄関→画面端 / 帰宅=画面端→玄関(同じ移動アニメーションの向きを逆にするだけ)
   const slowK=w.slow?A.SLOW:1, speed=A.SPEED*slowK, step=S.DT/slowK;     // 高齢者は移動もコマ切替も 2/3
   const dur=Math.abs(x1-x0)/speed;
   const top=(A.FEET-S.SOLE*k);                                           // 靴底の下端を歩道に合わせる
   const p=(v,d)=>(v/d).toFixed(3);
   const st='left:'+p(x0,3.4)+'%;top:'+p(top,2.3)+'%;width:'+p(fw,3.4)+'%;height:'+p(fh,2.3)+'%;'
-    +'--aw-x0:'+p(x0,3.4)+'%;--aw-x1:'+p(x1,3.4)+'%;--aw-t:'+dur.toFixed(2)+'s;--aw-p:'+(step*S.ORDER.length).toFixed(3)+'s';
+    +'--aw-x0:'+p(x0,3.4)+'%;--aw-x1:'+p(x1,3.4)+'%;--aw-t:'+dur.toFixed(2)+'s;--aw-p:'+(step*S.ORDER.length).toFixed(3)+'s'
+    +(w.back ? ';--aw-of:'+A.BACK_FADE+'s;--aw-od:'+Math.max(0,dur-A.BACK_FADE).toFixed(2)+'s' : '');   // 帰宅: 最後の BACK_FADE 秒でフェードアウト
   const imgs=S.ORDER.map((f,i)=>'<img class="'+(hd?'aw-h':'aw-f')+(i+1)+'" src="'+A.DIR+S.base+'_'+f+'.png" alt="" draggable="false">').join('');
-  return '<div class="apt3f-w'+(w.right?' aw-r':'')+(hd?' aw-hd':'')+'" aria-hidden="true" data-room="'+String(w.room.num).replace(/[^0-9A-Za-z_-]/g,'')+'" data-sprite="'+w.sprite+'" data-slow="'+(w.slow?1:0)+'" style="'+st+'">'
+  return '<div class="apt3f-w'+(w.right?' aw-r':'')+(w.back?' aw-back':'')+(hd?' aw-hd':'')+'" data-dir="'+(w.back?'back':'out')+'" aria-hidden="true" data-room="'+String(w.room.num).replace(/[^0-9A-Za-z_-]/g,'')+'" data-sprite="'+w.sprite+'" data-slow="'+(w.slow?1:0)+'" style="'+st+'">'
     +'<div class="aw-in">'+imgs+'</div></div>';
 }
 
@@ -6377,7 +6392,7 @@ function _aptWalkerArm(){
   });
 }
 
-// 物件タブ表示中の継続歩行: 1人歩く→画面外で消える→1〜3秒待つ→次、を繰り返す(同時に歩くのは最大1人)。
+// 物件タブ表示中の継続歩行: 1人歩く(外出または帰宅)→消える→1〜3秒待つ→次、を繰り返す(同時に歩くのは最大1人)。
 // _aptWalkTok は有効なループの番号(描画のたびに進めて古いループを無効にする・保存しない)。ループは 番号一致・ファサードが画面上・物件タブ のときだけ続く
 let _aptWalkTok=0;
 function _aptWalkerStop(){ _aptWalkTok++; }
@@ -6409,11 +6424,11 @@ async function _aptWalkLoop(tok,cont){
       const tm=setTimeout(()=>fin(),(dur+A.WAIT_MAX/1000+2)*1000);   // animationend が来なくても固まらない保険
       const on=e=>{ if(e.target===el) fin(); };
       fin=()=>{ clearInterval(iv); clearTimeout(tm); el.removeEventListener('animationend',on); res(); };
-      el.addEventListener('animationend',on);                // 玄関から画面端の外まで歩き終えた
+      el.addEventListener('animationend',on);                // 歩き終えた(外出=画面端の外 / 帰宅=玄関)
     });
     el.remove();
     if(!alive()) return;
-    prev=w.key;
+    prev={key:w.key, sprite:w.sprite};
   }
 }
 
