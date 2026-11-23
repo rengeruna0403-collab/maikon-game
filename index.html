@@ -243,6 +243,9 @@ body{font-family:'Noto Sans JP',sans-serif;background:var(--bg);color:var(--text
 .apt3f-w .aw-h1{animation-name:aptWalkH1}
 .apt3f-w .aw-h2{animation-name:aptWalkH2}
 .apt3f-w .aw-h3{animation-name:aptWalkH3}
+/* 画像の読み込み待ち(JSが aw-wait を付け外し): 待機中は非表示・アニメーションなし。外すと玄関から最初のコマで歩き始める */
+.apt3f-w.aw-wait{visibility:hidden}
+.apt3f-w.aw-wait,.apt3f-w.aw-wait .aw-in,.apt3f-w.aw-wait img{animation:none}
 @keyframes aptWalkH1{0%{visibility:visible}33.333%{visibility:hidden}100%{visibility:hidden}}
 @keyframes aptWalkH2{0%{visibility:hidden}33.333%{visibility:visible}66.667%{visibility:hidden}100%{visibility:hidden}}
 @keyframes aptWalkH3{0%{visibility:hidden}66.667%{visibility:visible}100%{visibility:hidden}}
@@ -6294,9 +6297,13 @@ const _APT_WALK = {
   P:32, FEET:205, DOORX:255,            // 人物の高さ(基準単位=外観340幅に対する値)・靴底の下端y(歩道は202〜207)・共用玄関の扉の中心x
   SPEED:45, STEP:0.28, SLOW:2/3,        // 標準速度(基準単位/秒)・歩行コマの切替間隔(秒)・高齢者の倍率(速度とコマ切替の両方に適用)
   AGE_SLOW:60,                          // この年齢以上は SLOW
+  WAIT_MAX:10000,                       // 画像の読み込みを待つ上限(ms)。超えたら読み込み途中でも歩き始める(永久に待たない)
   DIR:'assets/miniature/chars/residents/walk/',
   GENERIC:['resident_01_navy_hoodie','resident_02_bob_lavender','resident_03_glasses_suit','resident_04_scarf_cardigan',
            'resident_05_elderly_cane','resident_06_cap_jacket','resident_07_bandana_apron','resident_08_headphones'],
+  // 年齢帯→GENERICの添字2つ(39歳以下=03・04 / 40〜59歳=01・02 / 60歳以上=05・06)。2種のどちらかを名前ハッシュで選ぶ。07・08(子供)の画像は保持するが一般入居者には使わない
+  AGE_PAIRS:[ {to:39,idx:[2,3]}, {to:59,idx:[0,1]}, {to:Infinity,idx:[4,5]} ],
+  AGE_UNKNOWN:[0,1,2,3,4,5],            // 年齢が欠損・不正(数値でない・負)のときの候補: 子供を除く6種から名前ハッシュで選ぶ
   TANAKA:'tanaka_kazuo',                // 田中和夫(isCharacter==='tanaka')専用
   // 高解像度素材の住民(登録した住民だけ専用の寸法・コマ順・コマ時間。未登録は従来の60×72・walk1/walk2の2コマ)
   // W,H=1コマの画素数 / PERSON=人物の高さ(画素) / SOLE=靴底の下端(コマ上端からの画素) / CX=体の基準点x / ORDER=再生順 / DT=1コマの秒数 / FIXED=年齢による減速(60歳以上は2/3)を適用せず、標準速度・DTのまま固定
@@ -6314,10 +6321,13 @@ const _APT_WALK = {
 };
 // 文字列→32bit符号なし整数(FNV-1a)。毎回同じ値を返す(保存不要で「同じ住民=同じ外見」にするため)
 function _aptHash(s){ s=String(s==null?'':s); let h=2166136261; for(let i=0;i<s.length;i++){ h^=s.charCodeAt(i); h=Math.imul(h,16777619); } return h>>>0; }
-// 住民→画像。田中和夫は専用、その他は名前のハッシュで汎用8種から(名前・年齢などから性別は推測しない)
+// 住民→画像。田中和夫は専用。その他は年齢帯ごとの2種から名前のハッシュで選ぶ(性別は推測しない・年齢が不正なら子供を除く6種から選ぶ)
 function _aptWalkerSprite(t){
   if(t && t.isCharacter==='tanaka') return _APT_WALK.TANAKA;
-  return _APT_WALK.GENERIC[_aptHash(t && t.name) % _APT_WALK.GENERIC.length];
+  const A=_APT_WALK, age=(t && t.age!=null && t.age!=='') ? Number(t.age) : NaN;
+  const band=(Number.isFinite(age) && age>=0) ? A.AGE_PAIRS.find(b=>age<=b.to) : null;
+  const idx=band ? band.idx : A.AGE_UNKNOWN;
+  return A.GENERIC[ idx[_aptHash(t && t.name) % idx.length] ];
 }
 // 今日歩く住民の決定(null=歩かない)。条件: DEV_MODEでない・表示中の建物に入居者がいる・日付ハッシュが5の倍数
 function _aptWalkerPick(b){
@@ -6350,6 +6360,18 @@ function _aptWalkerHtml(b){
   const imgs=S.ORDER.map((f,i)=>'<img class="'+(hd?'aw-h':'aw-f')+(i+1)+'" src="'+A.DIR+S.base+'_'+f+'.png" alt="" draggable="false">').join('');
   return '<div class="apt3f-w'+(w.right?' aw-r':'')+(hd?' aw-hd':'')+'" aria-hidden="true" data-room="'+String(w.room.num).replace(/[^0-9A-Za-z_-]/g,'')+'" data-sprite="'+w.sprite+'" data-slow="'+(w.slow?1:0)+'" style="'+st+'">'
     +'<div class="aw-in">'+imgs+'</div></div>';
+}
+
+// 描画直後に呼ぶ(renderTab)。歩行画像の3枚が読み込めるまで待ってから歩き始める(読み込み失敗・上限時間でも開始する)
+function _aptWalkerArm(){
+  document.querySelectorAll('.apt3f-w').forEach(w=>{
+    if(w.dataset.awArmed) return; w.dataset.awArmed='1';
+    w.classList.add('aw-wait');
+    let done=false; const go=()=>{ if(done) return; done=true; w.classList.remove('aw-wait'); };
+    const ready=[...w.querySelectorAll('img')].map(i=>i.decode ? i.decode().catch(()=>{}) : new Promise(r=>{ if(i.complete) r(); else { i.onload=i.onerror=()=>r(); } }));
+    Promise.all(ready).then(go);
+    setTimeout(go,_APT_WALK.WAIT_MAX);
+  });
 }
 
 function _renderAptFacade3F(b){
@@ -16957,6 +16979,7 @@ function renderTab(){
     _html += `<div style="padding:10px 0 20px"><button onclick="setTab('home')" style="width:100%;padding:12px;background:var(--warm);border:1.5px solid #DDD0B0;border-radius:12px;font-size:13px;font-weight:700;cursor:pointer;color:var(--gr3)">← ホームへ戻る</button></div>`;
   }
   m.innerHTML=_html;
+  try { if(G.tab==='apt') _aptWalkerArm(); } catch(_e){ /* ignore */ }
   _updateAdvFixed();
   syncCaseTabHighlights();
   if(G.tab === 'home' && G.tut && G.tut.phase === 'done') requestAnimationFrame(focusInitialSetupTarget);
