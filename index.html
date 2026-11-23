@@ -6291,13 +6291,14 @@ function _aptRoomsBySlot(b){
 }
 
 // ── 住民歩行(桜橋ハイツ外観・3階建てのみ): 入居中の住民が共用玄関から出て、歩道を左右どちらかへ歩く ──
-// 発生条件は旧外観の「入居者がたまに廊下を歩く」を踏襲(日付ハッシュ(日×3+月)が5の倍数=20%の日・DEV_MODEでは出さない・描画のたびに1回歩く)。
-// 描画のみ: 状態・乱数・保存には触れない(同じ日・同じ入居者なら毎回同じ人が歩く)。人物は入居者のうち1人(世帯は代表者1人分)。
+// 物件タブを表示している間、入居中の住民が1人ずつ繰り返し歩く(DEV_MODEでは出さない)。
+// 描画のみ: 状態・保存には触れない(乱数は Math.random のみ)。人物は入居者のうち1人(世帯は代表者1人分)。
 const _APT_WALK = {
   P:32, FEET:205, DOORX:255,            // 人物の高さ(基準単位=外観340幅に対する値)・靴底の下端y(歩道は202〜207)・共用玄関の扉の中心x
   SPEED:45, STEP:0.28, SLOW:2/3,        // 標準速度(基準単位/秒)・歩行コマの切替間隔(秒)・高齢者の倍率(速度とコマ切替の両方に適用)
   AGE_SLOW:60,                          // この年齢以上は SLOW
   WAIT_MAX:10000,                       // 画像の読み込みを待つ上限(ms)。超えたら読み込み途中でも歩き始める(永久に待たない)
+  FIRST_MS:1000, GAP_MIN:1000, GAP_MAX:3000,   // 継続歩行: 物件タブを開いてから最初の登場まで / 退場から次の登場までの待ち(ms, GAP_MIN〜GAP_MAX)
   DIR:'assets/miniature/chars/residents/walk/',
   GENERIC:['resident_01_navy_hoodie','resident_02_bob_lavender','resident_03_glasses_suit','resident_04_scarf_cardigan',
            'resident_05_elderly_cane','resident_06_cap_jacket','resident_07_bandana_apron','resident_08_headphones'],
@@ -6329,23 +6330,25 @@ function _aptWalkerSprite(t){
   const idx=band ? band.idx : A.AGE_UNKNOWN;
   return A.GENERIC[ idx[_aptHash(t && t.name) % idx.length] ];
 }
-// 今日歩く住民の決定(null=歩かない)。条件: DEV_MODEでない・表示中の建物に入居者がいる・日付ハッシュが5の倍数
-function _aptWalkerPick(b){
+// 次に歩く住民の決定(null=歩かない)。条件: DEV_MODEでない・表示中の建物に入居者がいる。入居中の住民からランダムに1人・向きもランダム。
+// prevKey=直前に歩いた住民のキー: 2人以上いるときは同じ人が続けて出ないようにする。描画のみ: 状態・保存には触れない
+function _aptWalkerPick(b, prevKey){
   if(DEV_MODE) return null;
   const occ=(b.rooms||[]).filter(r=>r && r.tenant);
   if(!occ.length) return null;
-  if(((G.day||1)*3+(G.month||1)) % 5 !== 0) return null;
-  const seed=_aptHash((G.year||1)+'-'+(G.month||1)+'-'+(G.day||1));
-  const room=occ[seed % occ.length], t=room.tenant;
+  const keyOf=r=>String(r.num)+'|'+String(r.tenant.name);
+  let pool=occ;
+  if(occ.length>1 && prevKey!=null){ const o=occ.filter(r=>keyOf(r)!==prevKey); if(o.length) pool=o; }
+  const room=pool[Math.floor(Math.random()*pool.length)], t=room.tenant;
   const age=Number(t.age);
   const sprite=_aptWalkerSprite(t), hd=_APT_WALK.HD[sprite];
   const slow=(hd && hd.ELDER) || (!(hd && hd.FIXED) && ((t.isCharacter==='tanaka') || (Number.isFinite(age) && age>=_APT_WALK.AGE_SLOW)));   // FIXED の住民は年齢に関わらず標準速度
-  return { room:room, tenant:t, sprite:sprite, slow:slow, right:!!((seed>>>8)&1) };
+  return { room:room, tenant:t, sprite:sprite, slow:slow, right:Math.random()<0.5, key:keyOf(room) };
 }
-// 歩行要素のHTML(歩かない日は空文字)。足元は歩道に合わせ、素材は左向きなので右へ歩くときだけ反転する
+// 歩行要素のHTML(w=_aptWalkerPick の結果)。足元は歩道に合わせ、素材は左向きなので右へ歩くときだけ反転する
 // 素材は既存の60×72・2コマ(walk1/walk2を交互)が基本。_APT_WALK.HD に登録した住民だけ、専用の寸法・コマ順・コマ時間で動く(住民ごとの移動・速度・位置の計算は共通)
-function _aptWalkerHtml(b){
-  const w=_aptWalkerPick(b); if(!w) return '';
+function _aptWalkerHtml(w){
+  if(!w) return '';
   const A=_APT_WALK, hd=A.HD[w.sprite];
   const S=hd||{ base:w.sprite, W:60, H:72, PERSON:61, SOLE:66, CX:30, ORDER:['walk1','walk2'], DT:A.STEP };
   const k=A.P/S.PERSON, fw=S.W*k, fh=S.H*k;                             // 素材(人物高=PERSON画素)を人物の高さ P に拡大
@@ -6372,6 +6375,46 @@ function _aptWalkerArm(){
     Promise.all(ready).then(go);
     setTimeout(go,_APT_WALK.WAIT_MAX);
   });
+}
+
+// 物件タブ表示中の継続歩行: 1人歩く→画面外で消える→1〜3秒待つ→次、を繰り返す(同時に歩くのは最大1人)。
+// _aptWalkTok は有効なループの番号(描画のたびに進めて古いループを無効にする・保存しない)。ループは 番号一致・ファサードが画面上・物件タブ のときだけ続く
+let _aptWalkTok=0;
+function _aptWalkerStop(){ _aptWalkTok++; }
+function _aptWalkerStart(){
+  const tok=++_aptWalkTok;
+  if(DEV_MODE || G.tab!=='apt') return;
+  const cont=document.querySelector('#main-content .apt3f');
+  if(cont) _aptWalkLoop(tok,cont).catch(()=>{});
+}
+async function _aptWalkLoop(tok,cont){
+  const A=_APT_WALK, alive=()=>tok===_aptWalkTok && cont.isConnected && G.tab==='apt';
+  const wait=ms=>new Promise(r=>setTimeout(r,ms));
+  const gap=()=>A.GAP_MIN+Math.random()*(A.GAP_MAX-A.GAP_MIN);
+  let prev=null, delay=A.FIRST_MS;
+  while(true){
+    await wait(delay); if(!alive()) return;
+    delay=gap();
+    const b=G.buildings && G.buildings[G.selBuilding];
+    const w=b && _aptWalkerPick(b,prev);
+    if(!w) continue;                                        // 入居者0人(または建物なし)なら歩かず、次の機会にもう一度見る
+    cont.querySelectorAll('.apt3f-w').forEach(e=>e.remove());   // 念のため: 歩行要素は常に1つだけ
+    cont.insertAdjacentHTML('beforeend',_aptWalkerHtml(w));
+    const el=cont.querySelector('.apt3f-w'); if(!el) continue;
+    _aptWalkerArm();                                        // 画像3枚の読み込み待ち(失敗・10秒超でも開始)
+    await new Promise(res=>{
+      let fin=null;
+      const iv=setInterval(()=>{ if(!alive()) fin(); },500);  // 物件タブを離れた・再描画されたら待たずに終える
+      const dur=parseFloat(el.style.getPropertyValue('--aw-t'))||10;
+      const tm=setTimeout(()=>fin(),(dur+A.WAIT_MAX/1000+2)*1000);   // animationend が来なくても固まらない保険
+      const on=e=>{ if(e.target===el) fin(); };
+      fin=()=>{ clearInterval(iv); clearTimeout(tm); el.removeEventListener('animationend',on); res(); };
+      el.addEventListener('animationend',on);                // 玄関から画面端の外まで歩き終えた
+    });
+    el.remove();
+    if(!alive()) return;
+    prev=w.key;
+  }
 }
 
 function _renderAptFacade3F(b){
@@ -6481,7 +6524,7 @@ function _renderAptFacade3F(b){
     deckFront(s.num, s.x, s.T0, state==='occ');      // 洗濯物(入居中・手すりより手前の物干し設備)
   });
   const label = nm.replace(/[&<>"]/g,'') + ' 外観（3階建て・1階に舞昆茶屋と共用入口）入居' + cnt.occ + '室・募集中' + cnt.seek + '室・空室' + cnt.vac + '室';
-  return '<div class="apt3f" role="img" aria-label="'+label+'">'+c.top+h+c.bottom+_aptWalkerHtml(b)+'</div>';
+  return '<div class="apt3f" role="img" aria-label="'+label+'">'+c.top+h+c.bottom+'</div>';
 }
 
 function _renderAptFacade(b){
@@ -16979,7 +17022,7 @@ function renderTab(){
     _html += `<div style="padding:10px 0 20px"><button onclick="setTab('home')" style="width:100%;padding:12px;background:var(--warm);border:1.5px solid #DDD0B0;border-radius:12px;font-size:13px;font-weight:700;cursor:pointer;color:var(--gr3)">← ホームへ戻る</button></div>`;
   }
   m.innerHTML=_html;
-  try { if(G.tab==='apt') _aptWalkerArm(); } catch(_e){ /* ignore */ }
+  try { if(G.tab==='apt') _aptWalkerStart(); else _aptWalkerStop(); } catch(_e){ /* ignore */ }
   _updateAdvFixed();
   syncCaseTabHighlights();
   if(G.tab === 'home' && G.tut && G.tut.phase === 'done') requestAnimationFrame(focusInitialSetupTarget);
