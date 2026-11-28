@@ -7663,12 +7663,12 @@ const CASE_POOL = [
     ]},
 
   { id:'midori_apply_retry', conditionOnly:true, repeatable:true, character:'midori', sender:'佐々木みどり', icon:'👩', apCost:5, expireDays:14, category:'mgmt',
-    expirePenalty:{score:-2, news:'👩 今回もみどりとのご縁がつながらなかったようです。'},
+    expirePenalty:{},   // 2回目以降の再応募は、見送り・期限切れでも追加のペナルティなし(将来の採用機会を残す)
     title:'「もう一度、お願いできませんか」',
     body:'みどりから再び連絡が来た。\n\n「以前お断りされたんですが、\nまた来てしまいました。\n\n最近、舞昆茶屋さんがとても忙しそうで……\n一人では大変ではないかと思って。\n\n娘が学校に行っている間だけで構いません。\n9時から15時で。\n\nもう一度だけ考えていただけませんか？」',
     choices:[
       {label:'「詳しく話を聞かせてください」',cost:0,effects:{score:6,showMidoriInterview:true,profile:{people:2}},label2:'面談して採用を判断する',storyTag:'みどりともう一度詳しく話を聞くことにした。'},
-      {label:'「今はまだ難しいです」',cost:0,noAP:true,effects:{score:-4,profile:{finance:2}},label2:'また一人で続ける',storyTag:'再度断った。みどりは「わかりました」と静かに去った。',onResolve:'_midoriDecline'},
+      {label:'「今回は見送らせてください」',cost:0,noAP:true,effects:{score:0},label2:'また機会があれば',storyTag:'今回は見送った。みどりは「わかりました。また機会があれば」と静かに去った。',onResolve:'_midoriDecline'},
     ]},
   { id:'regular_feedback', sender:'常連客代表', icon:'☕', apCost:10, expireDays:21, category:'ops',
     title:'常連さんからの意見',
@@ -11156,11 +11156,20 @@ function _rehireDue(caseId,key,today){
 }
 const _REHIRE_TEXT={
   lunch_staff_shortage:{ title:'「昼のピーク、やっぱり二人では……」',
+    decline:{ label:'今回は見送る', cost:0, onResolve:'_lunchStaffDecline', effects:{ score:0 }, label2:'また機会があれば', storyTag:'今回は見送った。昼の体制は、また機会があれば考えよう。' },
     body:'みどりが、少し言いにくそうに声をかけてきた。\n\n「前にお話しした、昼の募集のことなんですが……\n最近も11時から13時ごろは、\nレジとお茶出しで手一杯で。\n\n無理にとは言いません。\nでも、もう一度だけ考えてもらえませんか」\n\n昼のピーク時間帯の人手不足は、まだ続いている。' },
   staff_shortage:{ title:'「夕方の体制、もう一度考えてみませんか」',
+    decline:{ label:'今回は見送る', cost:0, onResolve:'_arubaitoDecline', effects:{ score:0 }, label2:'また機会があれば', storyTag:'今回は見送った。夕方の体制は、また機会があれば考えよう。' },
     body:'成田さんがまた立ち寄って言った。\n\n「以前お話しした夕方の件ですが、\n15時以降も、お客さんは増えているようですね。\n\n人を入れない経営も、一つの選択です。\nただ、迎える余裕ができたなら、\nもう一度考えてみてはいかがでしょう」\n\n夕方以降の対応は、いまもオーナー一人に任されている。' },
 };
-function _addRehireCase(base){ if(!base) return; const again=(G.cases||[]).some(c=>c.id===base.id); addCase(again&&_REHIRE_TEXT[base.id]?Object.assign({},base,_REHIRE_TEXT[base.id]):base); }
+// 2回目以降の提案は、文面を変え、見送る選択肢のペナルティ(満足度・疲労・スコア)をなくす。初回の案件は既存のまま。
+function _addRehireCase(base){
+  if(!base) return;
+  const again=(G.cases||[]).some(c=>c.id===base.id), t=_REHIRE_TEXT[base.id];
+  if(!again||!t){ addCase(base); return; }
+  const v=Object.assign({},base,t,{ expirePenalty:{}, choices:[base.choices[0], t.decline] }); delete v.decline;
+  addCase(v);
+}
 function generateConditionCases(){
   if(!G.started) return;
   // ── v1.3i: 通常condition案件の日次分散制御 ──
@@ -14964,8 +14973,10 @@ function showArubaitoModal(){
 
 function rejectArubaito(){
   document.getElementById('event-modal').style.display = 'none';
-  G._arubaitoRejected = true;
-  G._arubaitoRejectedDay = (G.year-1)*360 + (G.month-1)*30 + G.day;
+  if((G.cases||[]).filter(c=>c.id==='staff_shortage').length < 2){   // 初回の提案のときだけ、従来の「見送り」の記録を残す
+    G._arubaitoRejected = true;
+    G._arubaitoRejectedDay = (G.year-1)*360 + (G.month-1)*30 + G.day;
+  }
   _setRehireDay('_arubaitoRetryDay');
   addStory('坂本大樹の採用を見送った。夕方の現場はしばらくオーナー自身が対応することになる。', 'normal');
   renderTab();
@@ -18404,10 +18415,10 @@ function _storePolicyPickerHtml(s, si, hasStaff){
         const staffLocked = !hasStaff;
         const _storeManager = G.staff.find(st => st.store === s.name && st.title === '店長');
         const policyOptions = [
-          { key:'owner', icon:'🧑‍🍳', label:'オーナーが店頭に立つ', sub: hasStaff ? '売上100%・スタッフと共同で営業します(人件費は引き続き発生)' : '売上100%・毎日AP-4(店頭での接客対応)', locked: false },
+          { key:'owner', icon:'🧑‍🍳', label:'オーナーが店頭に立つ', sub: hasStaff ? 'スタッフと共同で営業します。責任者不在による来客数の減少はありません。' : (G.staff.some(st => st.store === s.name) ? 'オーナーが店頭に立ちます。責任者不在による来客数の減少はありません。' : 'オーナーが接客します。責任者不在による来客数の減少はありません。毎日AP-4がかかります(店頭での接客対応)。'), locked: false },
           { key:'staff', icon: _storeManager ? '🏪' : '👩',
             label: _storeManager ? `店長（${_storeManager.name}）に委任する` : 'スタッフに任せる',
-            sub: _storeManager ? '店長が店舗の日常案件を週2件まで自動で処理・営業は通常どおり(売上100%)' : (hasStaff ? '店長不在(責任者不在)のため客数が0.8倍・店長に昇格すると通常営業に戻ります・人件費は変わりません' : '🔒 スタッフがいません'),
+            sub: _storeManager ? '責任者不在による来客数の減少はありません。店舗の日常案件を週2件まで自動で処理します。' : (hasStaff ? '責任者不在のため、来客見込みが20%減少します。店長に昇格すると、この減少はなくなります。人件費は変わりません。' : '🔒 スタッフがいません'),
             locked: staffLocked },
           { key:'closed', icon:'🔒', label:'臨時休業', sub:'売上なし・評判-1/日', locked: false },
         ];
