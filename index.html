@@ -7662,7 +7662,7 @@ const CASE_POOL = [
       {label:'「まだ自分でやれます」と答える',cost:0,noAP:true,effects:{score:3,profile:{finance:1}},label2:'自力継続',storyTag:'成田のアドバイスを断った。もう少し自分でやってみることにした。'},
     ]},
 
-  { id:'midori_apply_retry', conditionOnly:true, character:'midori', sender:'佐々木みどり', icon:'👩', apCost:5, expireDays:14, category:'mgmt',
+  { id:'midori_apply_retry', conditionOnly:true, repeatable:true, character:'midori', sender:'佐々木みどり', icon:'👩', apCost:5, expireDays:14, category:'mgmt',
     expirePenalty:{score:-2, news:'👩 今回もみどりとのご縁がつながらなかったようです。'},
     title:'「もう一度、お願いできませんか」',
     body:'みどりから再び連絡が来た。\n\n「以前お断りされたんですが、\nまた来てしまいました。\n\n最近、舞昆茶屋さんがとても忙しそうで……\n一人では大変ではないかと思って。\n\n娘が学校に行っている間だけで構いません。\n9時から15時で。\n\nもう一度だけ考えていただけませんか？」',
@@ -10210,7 +10210,7 @@ const DOMAIN_CASES = [
     ]},
 
   // ── 昼の人手不足（みどり採用後・顧客増加時）──
-  { id:'lunch_staff_shortage', conditionOnly:true, repeatable:false, domain:'staff', sender:'みどり', icon:'⏰',
+  { id:'lunch_staff_shortage', conditionOnly:true, repeatable:true, domain:'staff', sender:'みどり', icon:'⏰',
     apCost:0, expireDays:28, category:'ops',
     title:'「昼の時間帯、ちょっと厳しくなってきました」',
     body:'みどりが少し困った顔で話しかけてきた。\n\n「最近、11時から13時ごろが特にお客様が多くて。\n私一人では追いつかなくて——\n\nレジとお茶出しを同時にやると、\nどうしても待たせてしまうんです。\n\n昼の時間帯だけでも、もう一人いると\nずいぶん違うと思うんですが……」\n\n昼のピーク時間帯の人手不足が、限界に近づいている。',
@@ -10218,7 +10218,7 @@ const DOMAIN_CASES = [
       { label:'昼スタッフを募集する（10〜15時）', cost:0, ap:5,
         effects:{ score:5, hireLunchStaff:true },
         label2:'昼の体制を強化', storyTag:'昼勤務のスタッフを募集することにした。みどりの負担が減り、昼のピークを乗り越えられるようになりそうだ。' },
-      { label:'しばらくみどりと二人で頑張る', cost:0,
+      { label:'しばらくみどりと二人で頑張る', cost:0, onResolve:'_lunchStaffDecline',
         effects:{ score:-2, fatigue:12, staffSat:-5, storeSat:-4 },
         label2:'みどり負担増・疲労+12', storyTag:'採用は見送った。みどりには申し訳ないが、しばらく二人で乗り切るしかない。' },
     ]},
@@ -10396,7 +10396,7 @@ const DOMAIN_CASES = [
        storyTag:'丁重にお断りした。成田は「その判断も、あなたらしいですね」と笑った。'},
     ]},
 
-  { id:'staff_shortage', conditionOnly:true, repeatable:false, domain:'staff', sender:'成田', icon:'📋',
+  { id:'staff_shortage', conditionOnly:true, repeatable:true, domain:'staff', sender:'成田', icon:'📋',
     apCost:0, expireDays:28, category:'ops',
     title:'「次は夕方の体制ですね」',
     body:'成田さんが立ち寄って言った。\n\n「昼の人手は整いましたね。\nみどりさんと新しい方でうまく回っているようです。\n\nただ——\n15時以降はまだお一人ですよね？\n\nこのままお客さんが増えてくると、\n夕方以降に限界が来ると思います。\n\n夕方だけのアルバイトを一人、\n入れてみてはどうでしょう。\n17時から21時で\n月給は6万円ほど。\n\n昼夜それぞれに人が揃う体制になります」',
@@ -10404,7 +10404,7 @@ const DOMAIN_CASES = [
       { label:'夕方アルバイトを募集する（17〜21時・月給¥60,000）', cost:0, ap:5,
         effects:{ score:5, hireArubaito:true },
         label2:'夕方体制へ', storyTag:'夕方アルバイトを採用することにした。昼はみどりと昼スタッフ、夕方は坂本でカバーする体制へ。' },
-      { label:'しばらく一人で回す', cost:0,
+      { label:'しばらく一人で回す', cost:0, onResolve:'_arubaitoDecline',
         effects:{ score:-2, fatigue:10, storeSat:-5 },
         label2:'疲労+10・満足度-5', storyTag:'採用は見送った。夕方は引き続きオーナーが一人で対応する。' },
     ]},
@@ -10628,9 +10628,11 @@ function checkCaseExpiry(){
     if(c.id === 'midori_apply') G.tut.midoriShown = false;
     // みどり申し出・再応募が期限切れ→30日後に再応募可能
     if(c.id === 'midori_apply' || c.id === 'midori_apply_retry'){
-      G._midoriRetryDay = (G.year-1)*360+(G.month-1)*30+G.day+30;
+      _setRehireDay('_midoriRetryDay');
     }
     // 季節限定セット提案が期限切れ→30日後に再提案可能にする
+    if(c.id === 'lunch_staff_shortage') _setRehireDay('_lunchStaffRetryDay');   // 期限切れも見送りと同じ: 一定期間後に再提案
+    if(c.id === 'staff_shortage') _setRehireDay('_arubaitoRetryDay');
     if(c.id === 'gift_seasonal_proposal' && G.stores && G.stores[0]){
       const _expNow = (G.year-1)*360 + (G.month-1)*30 + G.day;
       G.stores[0].giftSeasonalRetryDay = _expNow + 30;
@@ -10674,7 +10676,7 @@ function staffAutoProcess(){
         if(_mafx.rep)   G.regions[0].reputation = Math.min(100, (G.regions[0].reputation||0) + _mafx.rep);
         if(_mafx.storeSat) _autoStore.satisfaction = Math.min(100, (_autoStore.satisfaction||70) + _mafx.storeSat);
         if(_mafx.custUp){
-          const _maCap = getStaffCapacity();
+          const _maCap = getStaffCapacity(_autoStore, {_unavail:[]});
           const _maCur = (_autoStore.newCustomers||0) + (_autoStore.regulars||0);
           const _maUp  = Math.min(_mafx.custUp, Math.max(0, _maCap - _maCur));
           if(_maUp > 0){
@@ -11139,6 +11141,26 @@ function generateWeeklyCases(){
   selected.forEach(c => addCase(c));
 }
 
+// 採用の再提案(みどり・田村・坂本): 未採用のまま既存の発生条件を満たしていれば、見送り(断る・期限切れ)から _REHIRE_DAYS 日後にもう一度提案する(暫定45日)。
+// 再提案日は G[key] に記録する(みどりは既存の _midoriRetryDay)。記録のない既存セーブは、最後の案件の発生日+期限日数+_REHIRE_DAYS を目安にする。
+// 同じ未解決の案件は重複させない。採用済みの人物の案件は、各発生条件(未採用)で出ない。見送りの既存ペナルティ・文面は変えない。
+const _REHIRE_DAYS=45;
+function _setRehireDay(key){ G[key]=(G.year-1)*360+(G.month-1)*30+G.day+_REHIRE_DAYS; }
+function _rehireDue(caseId,key,today){
+  const past=(G.cases||[]).filter(c=>c.id===caseId);
+  if(past.some(c=>!c.resolved)) return false;                  // 未解決の同じ案件がある(重複させない)
+  if(!past.length) return true;                                // まだ一度も出ていない
+  if(G[key]!=null) return today>=G[key];
+  const last=past.reduce((m,c)=>Math.max(m,(c.createdTotalDays||0)+(c.expireDays||28)),0);
+  return today>=last+_REHIRE_DAYS;
+}
+const _REHIRE_TEXT={
+  lunch_staff_shortage:{ title:'「昼のピーク、やっぱり二人では……」',
+    body:'みどりが、少し言いにくそうに声をかけてきた。\n\n「前にお話しした、昼の募集のことなんですが……\n最近も11時から13時ごろは、\nレジとお茶出しで手一杯で。\n\n無理にとは言いません。\nでも、もう一度だけ考えてもらえませんか」\n\n昼のピーク時間帯の人手不足は、まだ続いている。' },
+  staff_shortage:{ title:'「夕方の体制、もう一度考えてみませんか」',
+    body:'成田さんがまた立ち寄って言った。\n\n「以前お話しした夕方の件ですが、\n15時以降も、お客さんは増えているようですね。\n\n人を入れない経営も、一つの選択です。\nただ、迎える余裕ができたなら、\nもう一度考えてみてはいかがでしょう」\n\n夕方以降の対応は、いまもオーナー一人に任されている。' },
+};
+function _addRehireCase(base){ if(!base) return; const again=(G.cases||[]).some(c=>c.id===base.id); addCase(again&&_REHIRE_TEXT[base.id]?Object.assign({},base,_REHIRE_TEXT[base.id]):base); }
 function generateConditionCases(){
   if(!G.started) return;
   // ── v1.3i: 通常condition案件の日次分散制御 ──
@@ -11408,15 +11430,13 @@ function generateConditionCases(){
       // dw = midori.daysWorked（毎日加算）→ 採用後経過日数として使用
       // 21日ガード：採用メリット体験 → midori_growth(14日) → 昼問題 の順序を保証
       if(_totalGuestsP2 >= 18 && dw >= 21 && !_hasLunchStaff
-          && !G.cases.some(c => c.id === 'lunch_staff_shortage')){
-        const base = DOMAIN_CASES.find(c => c.id === 'lunch_staff_shortage');
-        if(base) addCase(base);
+          && _rehireDue('lunch_staff_shortage','_lunchStaffRetryDay',totalDays)){
+        _addRehireCase(DOMAIN_CASES.find(c => c.id === 'lunch_staff_shortage'));
       }
       // ── Phase 2：夕方人手不足（昼スタッフ採用後・顧客28人超・店舗Lv2以上）──
       if(_hasLunchStaff && _totalGuestsP2 >= 28 && (G.stores[0].level||1) >= 2
-          && !_hasArubaito && !G.cases.some(c => c.id === 'staff_shortage')){
-        const base = DOMAIN_CASES.find(c => c.id === 'staff_shortage');
-        if(base) addCase(base);
+          && !_hasArubaito && _rehireDue('staff_shortage','_arubaitoRetryDay',totalDays)){
+        _addRehireCase(DOMAIN_CASES.find(c => c.id === 'staff_shortage'));
       }
       // ── みどり新人教育イベント（昼スタッフ採用14日後・未発火）→ 分散制御
       if(_hasLunchStaff && G._lunchStaffHiredDay !== undefined){
@@ -13486,7 +13506,7 @@ function closeFollowUp(){
     if(_fx.customerLoyalty)
       G.customerLoyalty = Math.min(100, (G.customerLoyalty||0) + _fx.customerLoyalty);
     if(_fx.custRegular && G.stores[0]){
-      const _cap3 = getStaffCapacity();
+      const _cap3 = getStaffCapacity(G.stores[0], {_unavail:[]});
       const _cur3 = (G.stores[0].newCustomers||0) + (G.stores[0].regulars||0);
       const _reg3 = Math.min(_fx.custRegular, Math.max(0, _cap3 - _cur3));
       if(_reg3 > 0){
@@ -13755,16 +13775,18 @@ function getMidoriSuccessRate(){
   return Math.min(0.95, Math.max(0.25, rate));
 }
 
-function getStaffCapacity(){
-  // スタッフ構成に応じた1日の来客上限
-  if(!G.staff || !G.staff.length) return 20;
-  const _hasMidori     = G.staff.some(s => s.name === '佐々木みどり');
-  const _hasLunchStaff = G.staff.some(s => s.type === 'lunchStaff');
-  const _hasArubaito   = G.staff.some(s => s.type === 'arubaito');
-  if(_hasLunchStaff && _hasArubaito) return 62;
-  if(_hasLunchStaff || _hasArubaito) return 48;
-  if(_hasMidori) return 33;
-  return 20;
+// 店舗ごとの接客能力(1日に迎えられる来客数の目安)。その店舗で勤務できるスタッフの人数で決まる:
+//   0人=20・1人=33・2人=48・3人=62、4人目からは1人増えるごとに+14。みどり・田村・坂本・求人採用の一般スタッフを区別せず、人数として同等に扱う。
+// 担当店舗(staff.store)と当日の欠勤(staffUnavailableToday)を反映する(getAvailableStaffForStore と同じ)。opts={_unavail:[]} を渡すと欠勤を除いた通常配置で数える(客数の長期的な増加の上限判定用)。
+// オーナーの在店・営業方針・店長の有無は含めない(それらは getStoreOperatingStatus の縮小補正で扱う)。
+// 現時点では日次売上の計算(calcDailyRevenue)には使っていない。使うのは、イベント由来の客数増加の上限判定だけ。
+// みどり・田村・坂本の組み合わせでは従来の値(20/33/48/62)と同じ。
+const _STAFF_CAP={ BASE:[20,33,48,62], EXTRA:14 };
+function getStaffCapacity(store, opts={}){
+  const st=store||G.stores[0];
+  const n=st ? getAvailableStaffForStore(st, opts).length : 0;
+  const last=_STAFF_CAP.BASE.length-1;
+  return n<=last ? _STAFF_CAP.BASE[n] : _STAFF_CAP.BASE[last]+_STAFF_CAP.EXTRA*(n-last);
 }
 
 function delegateToMidori(){
@@ -13790,7 +13812,7 @@ function delegateToMidori(){
     }
     if(fx.custUp){
       const up = Math.max(1, Math.round(fx.custUp * scale * 0.35));
-      const _cap = getStaffCapacity();
+      const _cap = getStaffCapacity((ev && ev.storeName) ? G.stores.find(s=>s.name===ev.storeName) : G.stores[0], {_unavail:[]});
       const _dmStCu = (ev && ev.storeName) ? G.stores.find(s=>s.name===ev.storeName) : G.stores[0];
       if(_dmStCu){
         const _cur = (_dmStCu.newCustomers||0) + (_dmStCu.regulars||0);
@@ -14122,7 +14144,7 @@ function chooseEvent(idx, useFatigue){
     const _custScale = _daysSinceOpen < 90 ? 0.15 : _daysSinceOpen < 180 ? 0.35 : 0.65;
     const _scaledUp = Math.max(1, Math.round(fx.custUp * _custScale));
     // スタッフ容量を超えない範囲で加算（storeNameがある案件は該当店舗へ）
-    const _cap = getStaffCapacity();
+    const _cap = getStaffCapacity((ev && ev.storeName) ? G.stores.find(s=>s.name===ev.storeName) : G.stores[0], {_unavail:[]});
     const _cuSt = (ev && ev.storeName) ? G.stores.find(s=>s.name===ev.storeName) : G.stores[0];
     if(_cuSt){
       const _curTotal = (_cuSt.newCustomers || _cuSt.customers || 0) + (_cuSt.regulars || 0);
@@ -14134,7 +14156,7 @@ function chooseEvent(idx, useFatigue){
     }
   }
   if(fx.custRegular){
-    const _cap2 = getStaffCapacity();
+    const _cap2 = getStaffCapacity(G.stores[0], {_unavail:[]});
     const _curTotal2 = (G.stores[0].newCustomers || 0) + (G.stores[0].regulars || 0);
     const _actualReg = Math.min(fx.custRegular, Math.max(0, _cap2 - _curTotal2));
     if(_actualReg > 0){
@@ -14563,8 +14585,10 @@ function chooseEvent(idx, useFatigue){
       G.futureFlags[choice.futureFlag] = (G.year-1)*360 + (G.month-1)*30 + G.day;
     }
     if(choice.onResolve === '_midoriDecline'){
-      G._midoriRetryDay = (G.year-1)*360+(G.month-1)*30+G.day+30;
+      _setRehireDay('_midoriRetryDay');
     }
+    if(choice.onResolve === '_lunchStaffDecline') _setRehireDay('_lunchStaffRetryDay');
+    if(choice.onResolve === '_arubaitoDecline') _setRehireDay('_arubaitoRetryDay');
     if(choice.onResolve === '_midoriDreamTold'){
       G._midoriDreamTold = true;
     }
@@ -14894,7 +14918,7 @@ function showMidoriInterviewModal(){
           <div class="choice-lbl">佐々木さんにお願いする</div>
           <div class="choice-eff">午前〜昼の接客を任せる　人件費：月 ¥95,000</div>
         </button>
-        <button class="choice-btn" onclick="document.getElementById('event-modal').style.display='none';G._midoriRetryDay=(G.year-1)*360+(G.month-1)*30+G.day+30;addStory('みどりとの面談を終えた。今回は採用を見送ることにした。','normal');renderTab()">
+        <button class="choice-btn" onclick="document.getElementById('event-modal').style.display='none';_setRehireDay('_midoriRetryDay');addStory('みどりとの面談を終えた。今回は採用を見送ることにした。','normal');renderTab()">
           <div class="choice-lbl">今回は見送る</div>
           <div class="choice-eff">また次の機会に考える</div>
         </button>
@@ -14942,6 +14966,7 @@ function rejectArubaito(){
   document.getElementById('event-modal').style.display = 'none';
   G._arubaitoRejected = true;
   G._arubaitoRejectedDay = (G.year-1)*360 + (G.month-1)*30 + G.day;
+  _setRehireDay('_arubaitoRetryDay');
   addStory('坂本大樹の採用を見送った。夕方の現場はしばらくオーナー自身が対応することになる。', 'normal');
   renderTab();
 }
@@ -15011,6 +15036,7 @@ function showLunchStaffModal(){
 
 function rejectLunchStaff(){
   document.getElementById('event-modal').style.display = 'none';
+  _setRehireDay('_lunchStaffRetryDay');
   addStory('田村あかりの採用を見送った。昼のピーク対応はしばらくみどりとオーナーで乗り切ることになる。', 'normal');
   renderTab();
 }
@@ -15078,7 +15104,7 @@ function hireMidori(){
     skills:{service:68, cooking:55, management:40},
     daysWorked:0, salary:95000, growthPts:0, nextLevel:50, burden:10, satisfaction:75,
   });
-  G.stores[0].policy = 'staff'; // 自動的にスタッフ方針へ
+  // 営業方針は自動では変えない(採用と営業委任は別の経営判断。オーナーが店頭に立つ方針のままなら、採用後も共同営業を続ける)
   G.staffUnlocked = true;       // 人材タブ解放
   addStory('佐々木みどりを採用した。9〜15時の勤務。午前から昼の時間帯を支えてもらえる。15時以降はまだ一人だが、これで少し息ができる。','highlight');
   addNews('👩 佐々木みどり 採用（9〜15時・月給¥95,000）');
@@ -18372,6 +18398,42 @@ function renderHome(){
 }
 
 // ─────────── RENDER STORE ───────────
+// 営業方針の選択肢(メリット・デメリットは現行の仕様どおり)。スタッフがいる店舗でも選べるように、店舗タブのスタッフ表示の下にも出す
+function _storePolicyPickerHtml(s, si, hasStaff){
+  const policy = s.policy || 'owner';
+        const staffLocked = !hasStaff;
+        const _storeManager = G.staff.find(st => st.store === s.name && st.title === '店長');
+        const policyOptions = [
+          { key:'owner', icon:'🧑‍🍳', label:'オーナーが店頭に立つ', sub: hasStaff ? '売上100%・スタッフと共同で営業します(人件費は引き続き発生)' : '売上100%・毎日AP-4(店頭での接客対応)', locked: false },
+          { key:'staff', icon: _storeManager ? '🏪' : '👩',
+            label: _storeManager ? `店長（${_storeManager.name}）に委任する` : 'スタッフに任せる',
+            sub: _storeManager ? '店長が店舗の日常案件を週2件まで自動で処理・営業は通常どおり(売上100%)' : (hasStaff ? '店長不在(責任者不在)のため客数が0.8倍・店長に昇格すると通常営業に戻ります・人件費は変わりません' : '🔒 スタッフがいません'),
+            locked: staffLocked },
+          { key:'closed', icon:'🔒', label:'臨時休業', sub:'売上なし・評判-1/日', locked: false },
+        ];
+        return `<div style="background:var(--bg2);border-radius:12px;padding:12px 14px;margin-bottom:10px">
+          <div style="font-size:12px;font-weight:700;color:var(--muted);margin-bottom:8px">🗓 営業方針</div>
+          <div style="display:flex;flex-direction:column;gap:6px">
+            ${policyOptions.map(opt => opt.locked
+              ? `<div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;border:1.5px solid var(--bg2);background:var(--bg2);opacity:.55">
+                  <span style="font-size:16px">${opt.icon}</span>
+                  <div>
+                    <div style="font-size:13px">${opt.label}</div>
+                    <div style="font-size:10px;color:var(--muted)">${opt.sub}</div>
+                  </div>
+                </div>`
+              : `<label style="display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;border:1.5px solid ${policy===opt.key?'var(--gr)':'transparent'};background:${policy===opt.key?'#E8F5E9':'var(--card)'};cursor:pointer" onclick="setStorePolicy(${si},'${opt.key}')">
+                  <input type="radio" name="policy-${si}" ${policy===opt.key?'checked':''} style="accent-color:var(--gr);flex-shrink:0">
+                  <span style="font-size:16px">${opt.icon}</span>
+                  <div>
+                    <div style="font-size:13px;font-weight:${policy===opt.key?'700':'400'}">${opt.label}</div>
+                    <div style="font-size:10px;color:var(--muted)">${opt.sub}</div>
+                  </div>
+                </label>`).join('')}
+          </div>
+        </div>`;
+}
+
 function renderStore(){
   const si=G.selStore, s=G.stores[si];
   const tabs=G.stores.map((st,i)=>`
@@ -18748,7 +18810,7 @@ function renderStore(){
             <div style="font-size:13px;font-weight:700;color:var(--gr3)">${_staffLabel}が接客中</div>
             <div style="font-size:11px;color:var(--muted)">客数${s.customers}人/日 ✅ 自動対応中 — あなたのAPは他の仕事へ${_unavailStaff.length > 0 ? `（${_unavailStaff.map(st=>st.name).join('・')}は本日お休み）` : ''}</div>
           </div>
-        </div>`;
+        </div>` + _storePolicyPickerHtml(s, si, hasStaff);
       } else if(s.servedToday){
         return `<div style="background:#E3F2FD;border:1.5px solid #90CAF9;border-radius:12px;padding:12px 14px;margin-bottom:10px;display:flex;align-items:center;gap:10px">
           <span style="font-size:22px">☕</span>
@@ -18762,38 +18824,7 @@ function renderStore(){
           <div style="font-size:12px;color:var(--muted)">🍽️ メニューを追加すると営業が始まります（上のカードから追加できます）</div>
         </div>`;
       } else {
-        const policy = s.policy || 'owner';
-        const staffLocked = !hasStaff;
-        const _storeManager = G.staff.find(st => st.store === s.name && st.title === '店長');
-        const policyOptions = [
-          { key:'owner', icon:'🧑‍🍳', label:'オーナーが店頭に立つ', sub:'売上100%', locked: false },
-          { key:'staff', icon: _storeManager ? '🏪' : '👩',
-            label: _storeManager ? `店長（${_storeManager.name}）に委任する` : 'スタッフに任せる',
-            sub: _storeManager ? '担当店舗の定型opsを自動処理・AP消費なし' : (hasStaff ? 'AP消費なし・人件費発生' : '🔒 スタッフがいません'),
-            locked: staffLocked },
-          { key:'closed', icon:'🔒', label:'臨時休業', sub:'売上なし・評判-1/日', locked: false },
-        ];
-        return `<div style="background:var(--bg2);border-radius:12px;padding:12px 14px;margin-bottom:10px">
-          <div style="font-size:12px;font-weight:700;color:var(--muted);margin-bottom:8px">🗓 営業方針</div>
-          <div style="display:flex;flex-direction:column;gap:6px">
-            ${policyOptions.map(opt => opt.locked
-              ? `<div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;border:1.5px solid var(--bg2);background:var(--bg2);opacity:.55">
-                  <span style="font-size:16px">${opt.icon}</span>
-                  <div>
-                    <div style="font-size:13px">${opt.label}</div>
-                    <div style="font-size:10px;color:var(--muted)">${opt.sub}</div>
-                  </div>
-                </div>`
-              : `<label style="display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;border:1.5px solid ${policy===opt.key?'var(--gr)':'transparent'};background:${policy===opt.key?'#E8F5E9':'var(--card)'};cursor:pointer" onclick="setStorePolicy(${si},'${opt.key}')">
-                  <input type="radio" name="policy-${si}" ${policy===opt.key?'checked':''} style="accent-color:var(--gr);flex-shrink:0">
-                  <span style="font-size:16px">${opt.icon}</span>
-                  <div>
-                    <div style="font-size:13px;font-weight:${policy===opt.key?'700':'400'}">${opt.label}</div>
-                    <div style="font-size:10px;color:var(--muted)">${opt.sub}</div>
-                  </div>
-                </label>`).join('')}
-          </div>
-        </div>`;
+        return _storePolicyPickerHtml(s, si, hasStaff);
       }
     })()}
     <div class="card">
