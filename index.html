@@ -5011,6 +5011,45 @@ function _bustleLevel(s){
   return 4;
 }
 
+// ── にぎわい演出(追加客)の判定 ──
+// 表示専用: 売上・実来客数・セーブには触れない(ゲームの値は読み取るだけ)。既存の _bustleLevel(0〜4)・既存の客ループとは独立。
+// 実効来客数 = calcDailyRevenue と同じ入力(新規客+常連+宣伝などの臨時増)に、当日の営業状態(責任者不在=縮小0.8・スタッフ方針でスタッフ不在=半分・時短0.7・昼休み0.8)を反映した値
+const _BUSTLE={
+  NORMAL_MIN:8, BUSY_MIN:18,                        // 実効来客数: 7以下=閑散 / 8〜17=通常 / 18以上=繁盛
+  SLOTS:{ quiet:0, normal:1, busy:3 },              // 追加客の最大人数(閑散0・通常1・繁盛3。画面全体では既存の客2人+追加3人=最大5人。レジの行列は客A・客B・追加客の区別なく先着順で最大4人 _RQ.MAX。満員のときは待ち、待ちきれなければ購入せず退店)
+  GAP:{ normal:[8000,14000], busy:[5000,11000] },   // 追加客が退店してから次に入店するまでの待ち(ms。1人あたり): 通常で約3回/分・繁盛は人数が増えた分だけ多くなる
+  DINE_SLOTS:{ quiet:0, normal:0, busy:1 }, DINE_SLOTS_T:{ quiet:0, normal:0, busy:3 }, DINE_TERRACE:0.30,   // テラス設置時は3人(店内2席+テラス2席=客Bと合わせて最大4人)。行き先はテラス30%(客Bと同じ)
+          // 追加の食事客(店内の席で 注文→着席→配膳→食事→退席→片付け)の人数。繁盛のみ・買い物の追加客(SLOTS)とは別枠。第一段階は店内のみ
+  DINE_GAP:[2000,5000], DINE_EAT:[5000,9000],       // 追加の食事客が(片付けまで済んで)次に入店するまでの待ち(ms)・食事の長さ(ms。客Bは3.2〜5.7秒)。1回が約35秒で約1.5回/分 → 既存の客Bの店内利用(約1.1〜1.5回/分)と重なって、2席が時々そろって埋まる。第一段階の暫定値
+  // 追加客の床の高さは既存の客と同じ PY.floor を使う(以前は 40 で既存の客より4px高く、空中に浮いて見えた)
+  STAND_GAP:16, SIDESTEP_GAP:10,                    // 静止位置: 他キャラの居場所/行き先から16px以上(キャラ幅30の約半分)離れた立ち位置を選ぶ・10px未満に来られたら別の立ち位置へ寄る
+  REG_RATE:5/6,                                     // 追加客のうちレジを使う割合(6人に5人。毎回の乱数判定で、6人ごとに必ず1人という固定はしない)
+  Q_FRONT:166,                                      // 追加客が先頭に立つ位置(カウンター左端196の手前)。行列の間隔・最大人数は _RQ
+  Q_PATIENCE:40000, BUY:[1100,1700],                // 自分の番が来る前に待ちきれず退店する上限(ms。順番は抜かさない)・先頭での購入演出の長さ(ms)
+  STEP:6, X_MIN:38, X_MAX:150,                      // 棚の前の立ち位置の候補(基準x・6px刻み。レジ・席・みどりの動線(x≥190)には入らない)
+};
+function _storeBustleView(s){
+  const none={eff:0, level:'quiet', slots:0, dine:0}, B=_BUSTLE;
+  if(!s || !s.isOpen || s.policy==='closed' || s._tempClosed) return none;
+  const base=(s.newCustomers||s.customers||0)+(s.regulars||0);
+  let eff;
+  if((s.policy||'owner')==='staff' && !(G.staff||[]).some(st=>st.store===s.name)){
+    eff=base*0.5;                                   // calcDailyRevenue と同じ: スタッフ方針でスタッフ不在は半分
+  } else {
+    const ops=getStoreOperatingStatus(s);           // 読み取りのみ
+    if(ops.status==='closed') return none;
+    const td=(G.year-1)*360+(G.month-1)*30+G.day;
+    const bonus=(G._tempCustBonuses||[]).filter(b=>td<=b.endDay).reduce((a,b)=>a+(Number(b.amount)||0),0);   // 宣伝・フォロー等の臨時増
+    eff=base+bonus;
+    if(ops.status==='reduced') eff=Math.floor(eff*0.80);
+    if(s._shortHours) eff*=0.70;
+    if(s._lunchPause) eff*=0.80;
+  }
+  eff=Math.floor(eff);
+  const level=eff>=B.BUSY_MIN?'busy':eff>=B.NORMAL_MIN?'normal':'quiet';
+  return {eff, level, slots:B.SLOTS[level], dine:B.DINE_SLOTS[level]};
+}
+
 // ── miniature DOM/animation helpers ──
 const _mDelay=ms=>new Promise(r=>setTimeout(r,ms));
 
@@ -5065,6 +5104,109 @@ function _mSit(el,on){ on?el.classList.add('mini-sitting'):el.classList.remove('
 // テラス席専用の着席（客B横向き着席スプライト=5コマ目）。解除は _mSit(el,false) で共通
 function _mSitSide(el,on){ if(on){ el.classList.add('mini-sitting','mini-sitting-side'); } else { _mSit(el,false); } }
 
+// ── レジ行列(先着順): 既存の客(客A・客B)と追加客を区別しない共通の順番管理 ──
+// 札はレジへ向かう時点で取得し(_rqJoin)、順番は入れ替えない。先頭の立ち位置はその客の既定位置(客A=172・客B=164・追加客=166)、後ろの客は前の客の立ち位置から STEP 手前(キャラ幅30の約半分の重なり)。追加客がいなければ従来どおりの位置で、待ちもない。
+// 札はミニチュア(st)ごとの Map。レジを離れる時に _rqLeave で返す。切断・非表示・長時間(STALL)残った札は照会のたびに自動で破棄する(再描画・タブ移動・異常で札が残り続けない)。通常の順番待ちに時間切れはなく、先客を抜かさない(STALL は異常時の安全策だけ)。
+const _RQ={STEP:15, MAX:4, STALL:60000, WAIT:20000};   // WAIT: 行列が満員のとき、並ぶ前にその場で待つ上限(ms)。待ちきれなければ購入せず退店(客A・客B・追加客すべて共通)
+function _rqLine(st){
+  const m=st._rq||(st._rq=new Map()), now=Date.now(), out=[];
+  m.forEach((t,el)=>{
+    if(!el.isConnected || !(parseFloat(el.style.opacity)>0) || now-t.t0>_RQ.STALL) m.delete(el);
+    else out.push([el,t]);
+  });
+  out.sort((a,b)=>a[1].seq-b[1].seq);
+  return out;
+}
+function _rqJoin(st,el,defX){ _rqLine(st); st._rqN=(st._rqN||0)+1; st._rq.set(el,{seq:st._rqN,defX,t0:Date.now()}); }
+function _rqLeave(st,el){ if(st._rq) st._rq.delete(el); if(st._rqW) st._rqW.delete(el); }
+function _rqCount(st){ return _rqLine(st).length; }
+// 行列での自分の立ち位置と順位(0=先頭)。札が無ければ null
+function _rqSpot(st,el){
+  let x=null, rank=0;
+  for(const [e,t] of _rqLine(st)){ x=(x==null)?t.defX:x-_RQ.STEP; if(e===el) return {x,rank}; rank++; }
+  return null;
+}
+// 行列が満員(_RQ.MAX人)のときの待機: 客A・客B・追加客の区別なく、その場(棚の前・入口の内側など)で立ち止まって待つ。待つ人どうしも先着順(st._rqW)。
+// 並べるのは「行列に空きがあり、待っている人の中で自分が一番先に待ち始めた」とき。空いたら最後尾に並ぶ(順番は抜かさない)。_RQ.WAIT を過ぎたら false(購入断念)。
+// 待機札は _rqLeave・_rqLine と同じ条件(切断・非表示・長時間)で自動的に破棄する。ミニチュア(st)ごとの状態で、売上・実来客数・ゲーム状態には触れない。
+function _rqWaitList(st){
+  const m=st._rqW||(st._rqW=new Map()), now=Date.now(), out=[];
+  m.forEach((t,el)=>{
+    if(!el.isConnected || !(parseFloat(el.style.opacity)>0) || now-t.t0>_RQ.STALL) m.delete(el);
+    else out.push([el,t]);
+  });
+  out.sort((a,b)=>a[1].seq-b[1].seq);
+  return out;
+}
+// 行列に並ぶ(札を取る)。並べたら true。待ちきれなかった・シーンが消えたら false。待った場合は el.dataset.qw='1'(動作確認用)
+async function _rqEnterLine(st,el,defX,patience){
+  const W=st._rqW||(st._rqW=new Map()), S=st._rqStat||(st._rqStat={waited:0,gaveUp:0,joined:0,waitMs:[]});
+  st._rqWN=(st._rqWN||0)+1; const t0=Date.now(); W.set(el,{seq:st._rqWN,t0}); el.dataset.qw='';
+  try{
+    while(st.container.isConnected && el.isConnected){
+      const wl=_rqWaitList(st);
+      if(wl.length && wl[0][0]===el && _rqCount(st)<_RQ.MAX){                 // 空きがあり、待っている人の先頭 → 最後尾に並ぶ(awaitなしで札を取る)
+        W.delete(el); _rqJoin(st,el,defX); S.joined++;
+        if(el.dataset.qw==='1') S.waitMs.push(Date.now()-t0);
+        return true; }
+      if(el.dataset.qw!=='1'){ el.dataset.qw='1'; S.waited++; }
+      if(Date.now()-t0>patience){ S.gaveUp++; return false; }                // 待ちきれず購入断念
+      await _mDelay(150);
+    }
+    return false;
+  } finally { W.delete(el); }
+}
+// レジへ向かう時点で順番を取り、自分の順番の位置へ歩き、先頭になるまで待つ(前の客が離れたら前へ詰める)。先頭になったら true(以降は各処理の既存の接客)。満員で待ちきれなかったら false(呼び出し側が退店させる)。再描画で切り離されたら false
+async function _rqGoAndWait(st,el,defX,speed){
+  const sc=st.sc;
+  if(!(await _rqEnterLine(st,el,defX,_RQ.WAIT))) return false;
+  while(st.container.isConnected){
+    const me=_rqSpot(st,el);
+    if(!me) return true;                                  // 札が失効(異常時のみ): そのまま進む
+    const cur=parseFloat(el.style.left||0)/sc;
+    if(Math.abs(me.x-cur)>=1){ await _mWalkTo(el,me.x,sc,speed); continue; }
+    if(me.rank===0) return true;
+    await _mDelay(120);
+  }
+  return false;
+}
+
+// ── イートイン席の管理(店内の2席。客B・追加の食事客が共通で使う。表示専用でゲームの値には触れない) ──
+// 席の状態: free(空席) → reserved(予約済み: 注文の前に確保) → seated(着席中) → dirty(退席後・片付け待ち) → free(片付けが済んだら空席)
+// 状態はミニチュア(scene)ごとに持つので、再描画で作り直されれば古い予約は残らない。異常で止まった席は TTL 経過で自動的に空席へ戻す(食器も消す)。
+// 席は店内2席(kind:'indoor')と、テラス設置時のテラス2席(kind:'terrace'。左右)。各グループは [左, 右] の順。
+const _SEAT={TTL:150000};
+function _seatsOf(st){
+  if(!st._seats){ const P=st.MPX, T=st._terr;
+    st._seats=[
+      {id:0, kind:'indoor', x:P.custBSeatX,        food:st.foodIn,  chair:st.ch1, serveX:286, clearX:258, state:'free', by:null, t:0},
+      {id:1, kind:'indoor', x:P.eatinChairRight-3, food:st.foodIn2, chair:st.ch2, serveX:300, clearX:292, state:'free', by:null, t:0}];
+    if(T) st._seats.push(
+      {id:2, kind:'terrace', side:'L', x:T.TPX.chairL, food:T.foodTL, chair:null, state:'free', by:null, t:0},
+      {id:3, kind:'terrace', side:'R', x:T.TPX.chairR, food:T.foodTR, chair:null, state:'free', by:null, t:0}); }
+  return st._seats; }
+function _seatPrune(st){
+  const now=Date.now();
+  _seatsOf(st).forEach(s=>{ if(s.state!=='free' && now-s.t>_SEAT.TTL){
+    s.state='free'; s.by=null; s.t=now;
+    if(s.food){ s.food.style.opacity='0'; _setFoodClass(s.food,null); }
+    if(s.chair) s.chair.style.zIndex=''; } }); }
+// 空席を予約する。want=行きたい側('indoor'か'terrace')・prefer=その側で優先する席(0=左・1=右)。
+// 行きたい側が満席で、もう一方に空席があればそちらを使う(利用割合は満席時に多少ずれる)。どちらも空席がなければ null
+function _seatReserve(st,by,want,prefer){
+  _seatPrune(st);
+  const L=_seatsOf(st);
+  const grp=k=>{ const g=L.filter(x=>x.kind===k); return prefer===1?g.reverse():g; };
+  const s=grp(want).find(x=>x.state==='free') || grp(want==='indoor'?'terrace':'indoor').find(x=>x.state==='free');
+  if(!s) return null;
+  s.state='reserved'; s.by=by; s.t=Date.now(); return s; }
+function _seatSet(s,by,state){ if(s.by===by){ s.state=state; s.t=Date.now(); } }
+function _seatFree(s,by){ if(s.by===by){ s.state='free'; s.by=null; s.t=Date.now(); } }
+// 空席ができるまで待って予約する(見えない場所で待つ)。シーンが消えたら null
+async function _seatReserveWait(st,by,want,prefer){
+  while(st.container.isConnected){ const s=_seatReserve(st,by,want,prefer); if(s) return s; await _mDelay(300); }
+  return null; }
+
 // Build all DOM elements inside container. Returns state object for loops.
 function _buildMiniScene(container,showStaff,store){
   const W=container.offsetWidth||339;
@@ -5072,7 +5214,7 @@ function _buildMiniScene(container,showStaff,store){
   const S=n=>(n*sc)+'px';
   const MPX={
     offLeft:-30,door:14,doorCX:22,doorCX_char:11,shelfA:70,shelfB:128,counterCust:172,midoriX:204,
-    eatinTable:262,eatinTableW:50,eatinChairLeft:266,eatinChairRight:292,custBSeatX:263,
+    eatinTable:262,eatinTableW:72,eatinChairLeft:266,eatinChairRight:300,custBSeatX:263,   // 机72px(262〜334)・椅子2脚(間隔34px)。席1の着席位置は椅子-3(席0と同じ)=297
   };
   const MPY={floor:36,eatinSit:42,entryOutside:8};
 
@@ -5159,7 +5301,7 @@ function _buildMiniScene(container,showStaff,store){
     return w;
   }
   const ch1=mkChair(MPX.eatinChairLeft);
-  mkChair(MPX.eatinChairRight);
+  const ch2=mkChair(MPX.eatinChairRight);
 
   function mkChar(colorCls,label,zIdx){
     const c=_mMkEl(container,'div','mini-char '+colorCls);
@@ -5190,6 +5332,7 @@ function _buildMiniScene(container,showStaff,store){
 
   // 食器（配膳演出用）— 着席後の配膳タイミングで表示
   const foodIn=_mMkEl(container,'div','mini-food mini-food-in',{left:S(MPX.eatinTable+6),bottom:'65px'});
+  const foodIn2=_mMkEl(container,'div','mini-food mini-food-in2',{left:S(MPX.eatinChairRight+2),bottom:'65px'});   // 席1(右の椅子)の食器。席0の食器と同じ椅子+2の位置関係
 
   // ── Phase 2C-2: メニュー・改装の視覚連動 ──
   const _upgrades = (store && store.upgrades) || [];
@@ -5311,7 +5454,7 @@ function _buildMiniScene(container,showStaff,store){
   // 新商品POP: たもぎ茸舞昆専用画像待ちのため一時保留
   // 注: 商品の解放日(G.productUnlockDays)は、この版では記録していない（開発版にのみある記録処理は未導入）
 
-  return {container,sc,midori,custA,custB,bubble,ch1,MPX,MPY,showStaff,foodIn,store,_aAtReg:false,_bAtReg:false,_midoriPhase:'idle'};
+  return {container,sc,midori,custA,custB,bubble,ch1,ch2,MPX,MPY,showStaff,foodIn,foodIn2,store,_aAtReg:false,_bAtReg:false,_midoriPhase:'idle'};
 }
 
 // ── animation loops — exit when container leaves DOM ──
@@ -5370,11 +5513,13 @@ async function _loopCustAMini(st,startDelay){
     await _mWalkTo(custA,Math.random()>.5?PX.shelfB:PX.shelfA,sc,90);
     if(!container.isConnected) break;
     await _mDelay(1500+Math.random()*1500); if(!container.isConnected) break;
-    await _mWalkTo(custA,PX.counterCust,sc,85);
+    const _okQ=await _rqGoAndWait(st,custA,PX.counterCust,85);   // レジ行列: 順番を取って並ぶ(満員なら待ち、待ちきれなければ購入せず退店)
     if(!container.isConnected) break;
+    if(!_okQ){ await _mWalkTo(custA,PX.doorCX_char,sc,100); if(!container.isConnected) break; await _mLeaveDoor(custA,PY.entryOutside); continue; }
     _mFace(custA,'right');
     st._aAtReg=true; await _mDelay(1800); if(!container.isConnected) break;
     st._aAtReg=false;
+    _rqLeave(st,custA);
     await _mWalkTo(custA,PX.doorCX_char,sc,100); if(!container.isConnected) break;
     await _mLeaveDoor(custA,PY.entryOutside);
   }
@@ -5398,7 +5543,8 @@ async function _loopCustAMidori(st, startDelay){
     await _mWalkTo(custA,Math.random()>.5?PX.shelfB:PX.shelfA,sc,90); if(!container.isConnected) break;
     await _mDelay(1500+Math.random()*1500); if(!container.isConnected) break;
     // レジへ移動
-    await _mWalkTo(custA,PX.counterCust,sc,85); if(!container.isConnected) break;
+    const _okQ=await _rqGoAndWait(st,custA,PX.counterCust,85); if(!container.isConnected) break;   // レジ行列: 順番を取って並ぶ(満員なら待ち、待ちきれなければ購入せず退店)
+    if(!_okQ){ await _mWalkTo(custA,PX.doorCX_char,sc,100); if(!container.isConnected) break; await _mLeaveDoor(custA,PY.entryOutside); continue; }
     _mFace(custA,'right');
     // みどりが配膳・片付け・テラス往復・別客会計中なら空くまでレジ前待機
     while(st._midoriPhase!=='idle'){ await _mDelay(200); if(!container.isConnected) break; }
@@ -5417,6 +5563,7 @@ async function _loopCustAMidori(st, startDelay){
     } finally {
       st._midoriPhase='idle';
     }
+    _rqLeave(st,custA);
     // 退店
     await _mWalkTo(custA,PX.doorCX_char,sc,100); if(!container.isConnected) break;
     await _mLeaveDoor(custA,PY.entryOutside); if(!container.isConnected) break;
@@ -5610,7 +5757,11 @@ async function _loopSeatRoute(st){
     _mFace(midori,'left');
   }
 
+  // 追加の食事客(_loopBustleExtras)が同じ配膳・片付け・テラス席を使えるように公開。席の一覧(店内2席+テラス設置時はテラス2席)はここで作る
+  st._terr=tWrap?{tWrap,foodTL,foodTR,custTB,TPX,SIT_OFF,serve:_serveTerrace,clear:_clearTerrace}:null;
+  st._seats=null; _seatsOf(st);
   st._seatStats={indoor:0,terrace:0};
+  st._serveIndoor=_serveIndoor; st._clearIndoor=_clearIndoor;
 
   // ── ヘルパー: レジ前 bubble 表示（dur ms後に消える） ──
   function _regBubble(text){
@@ -5629,8 +5780,10 @@ async function _loopSeatRoute(st){
   }
 
   // ── 店内配膳 ──
-  async function _serveIndoor(){
+  // seat: 席(省略時は席0=従来どおり)。席ごとに食器と配膳位置を変える
+  async function _serveIndoor(seat){
     if(!container.isConnected) return;
+    const food=seat?seat.food:foodIn, serveX=seat?seat.serveX:286;
     if(showStaff.midori){
       // 客Aの会計中など、みどりが別の接客をしていれば空くまで待機
       while(st._midoriPhase!=='idle'){ await _mDelay(200); if(!container.isConnected) return; }
@@ -5641,9 +5794,9 @@ async function _loopSeatRoute(st){
         await _mWalkTo(midori,248,sc,90); if(!container.isConnected) return;
         midori.style.zIndex='15'; // 客席へ: 着席中ch1(14)・カウンター(13)・客B(8)より手前
         _mSetBottom(midori,PY.floor,260); await _mDelay(300); if(!container.isConnected) return;
-        await _mWalkTo(midori,286,sc,80); if(!container.isConnected) return;
+        await _mWalkTo(midori,serveX,sc,80); if(!container.isConnected) return;
         _mFace(midori,'left');
-        foodIn.style.opacity='1';
+        food.style.opacity='1';
         await _mDelay(350); if(!container.isConnected) return;
         // 帰路開始
         st._midoriPhase='return';
@@ -5660,13 +5813,14 @@ async function _loopSeatRoute(st){
     } else {
       // オーナーのみ：食器のみ出現
       await _mDelay(400); if(!container.isConnected) return;
-      foodIn.style.opacity='1';
+      food.style.opacity='1';
     }
   }
 
   // ── 店内片付け ──
-  async function _clearIndoor(){
+  async function _clearIndoor(seat){
     if(!container.isConnected) return;
+    const food=seat?seat.food:foodIn, clearX=seat?seat.clearX:258;
     if(showStaff.midori){
       while(st._midoriPhase!=='idle'){ await _mDelay(200); if(!container.isConnected) return; }
       st._midoriPhase='clearing';
@@ -5675,8 +5829,8 @@ async function _loopSeatRoute(st){
         _mFace(midori,'right');
         await _mWalkTo(midori,248,sc,90); if(!container.isConnected) return;
         _mSetBottom(midori,PY.floor,260); await _mDelay(300); if(!container.isConnected) return;
-        await _mWalkTo(midori,258,sc,80); if(!container.isConnected) return;
-        foodIn.style.opacity='0';
+        await _mWalkTo(midori,clearX,sc,80); if(!container.isConnected) return;
+        food.style.opacity='0';
         await _mDelay(300); if(!container.isConnected) return;
         // 帰路開始
         st._midoriPhase='return';
@@ -5686,13 +5840,13 @@ async function _loopSeatRoute(st){
         await _mWalkTo(midori,PX.midoriX,sc,90); if(!container.isConnected) return;
         _mFace(midori,'left');
       } finally {
-        _setFoodClass(foodIn,null); // 次の来客に備えてPNGクラスをリセット
+        _setFoodClass(food,null); // 次の来客に備えてPNGクラスをリセット
         st._midoriPhase='idle';
       }
     } else {
       // オーナーのみ：食器のみ消える
-      foodIn.style.opacity='0';
-      _setFoodClass(foodIn,null); // 次の来客に備えてPNGクラスをリセット
+      food.style.opacity='0';
+      _setFoodClass(food,null); // 次の来客に備えてPNGクラスをリセット
       await _mDelay(400); if(!container.isConnected) return;
     }
   }
@@ -5792,16 +5946,23 @@ async function _loopSeatRoute(st){
   }
 
   // ── 店内来客（逐次） ──
-  async function _runIndoorVisit(){
-    custB.style.transition='none';
-    _mSetPos(custB,PX.doorCX_char,PY.entryOutside,sc);
-    custB.style.opacity='0'; custB.style.zIndex='11';
-    _mFace(custB,'right'); _mSit(custB,false);
-    if(ch1) ch1.style.zIndex='';
-    st._bAtReg=false;
-    await _mDelay(4000+Math.random()*4000); if(!container.isConnected) return;
+  // pre: 席が確保済みで呼ばれたとき(テラスが満席で店内の席へ振り替えられたとき)。入店前の待ち・席の確保は済んでいる
+  async function _runIndoorVisit(pre){
+    let seat=pre||null;
+    if(!seat){
+      custB.style.transition='none';
+      _mSetPos(custB,PX.doorCX_char,PY.entryOutside,sc);
+      custB.style.opacity='0'; custB.style.zIndex='11';
+      _mFace(custB,'right'); _mSit(custB,false);
+      st._bAtReg=false;
+      await _mDelay(4000+Math.random()*4000); if(!container.isConnected) return;
+      // 席を注文の前に確保(通常は店内の席0=従来どおり。追加の食事客が席0を使っていれば席1。店内が満席でテラスに空席があればテラス。全部埋まっていれば入店前に空くまで待つ=見えない)
+      seat=await _seatReserveWait(st,custB,'indoor',0); if(!seat||!container.isConnected) return;
+      if(seat.kind==='terrace') return _runTerraceVisit(seat);
+    }
     await _mEnterDoor(custB,PY.floor,'11'); if(!container.isConnected) return;
-    await _mWalkTo(custB,PX.counterCust-8,sc,88); if(!container.isConnected) return;
+    const _okQ=await _rqGoAndWait(st,custB,PX.counterCust-8,88); if(!container.isConnected) return;   // レジ行列: 順番を取って並ぶ(満員なら待ち、待ちきれなければ購入せず退店。確保した席は返す)
+    if(!_okQ){ _seatFree(seat,custB); await _mWalkTo(custB,PX.doorCX_char,sc,88); if(!container.isConnected) return; await _mLeaveDoor(custB,PY.entryOutside); return; }
     _mFace(custB,'right');
     // みどり在勤時：他の接客が終わるまで待機してからレジ接客フェーズを取得
     if(showStaff.midori){
@@ -5816,50 +5977,61 @@ async function _loopSeatRoute(st){
     } finally {
       if(showStaff.midori) st._midoriPhase='idle';
     }
+    _rqLeave(st,custB);
     custB.style.zIndex='14';
-    await _mWalkTo(custB,PX.custBSeatX-8,sc,88); if(!container.isConnected) return;
-    await _mWalkTo(custB,PX.custBSeatX,sc,40); if(!container.isConnected) return;
-    if(ch1) ch1.style.zIndex='14';
+    await _mWalkTo(custB,seat.x-8,sc,88); if(!container.isConnected) return;
+    await _mWalkTo(custB,seat.x,sc,40); if(!container.isConnected) return;
+    if(seat.chair) seat.chair.style.zIndex='14';
     custB.classList.remove('mini-walking');
     custB.style.zIndex='8'; _mFace(custB,'left');
     _mSit(custB,true); _mSetBottom(custB,PY.eatinSit,250);
+    _seatSet(seat,custB,'seated');
     await _mDelay(350); if(!container.isConnected) return;
     // 配膳（着席完了後に開始）— 来客ごとにメニューから料理PNGを選択
     const _indoorFoodCls=_pickFoodClasses(st.store&&st.store.menu);
-    if(_indoorFoodCls) _setFoodClass(foodIn,_indoorFoodCls[0]);
-    await _serveIndoor(); if(!container.isConnected) return;
+    if(_indoorFoodCls) _setFoodClass(seat.food,_indoorFoodCls[0]);
+    await _serveIndoor(seat); if(!container.isConnected) return;
     // 飲食（配膳完了後に開始）
     await _mDelay(3200+Math.random()*2500); if(!container.isConnected) return;
     // 完食：空食器に切り替え（客Bが退席するまでテーブルに残る）
-    if(_indoorFoodCls) _setFoodClass(foodIn,_indoorFoodCls[1]);
+    if(_indoorFoodCls) _setFoodClass(seat.food,_indoorFoodCls[1]);
     // 退席
     _mSit(custB,false); _mSetBottom(custB,PY.floor,300);
+    _seatSet(seat,custB,'dirty');
     await _mDelay(250); if(!container.isConnected) return;
-    if(ch1) ch1.style.zIndex='';
+    if(seat.chair) seat.chair.style.zIndex='';
     custB.style.zIndex='14'; await _mDelay(150);
-    await _mWalkTo(custB,PX.custBSeatX-8,sc,50); if(!container.isConnected) return;
+    await _mWalkTo(custB,seat.x-8,sc,50); if(!container.isConnected) return;
     await _mWalkTo(custB,PX.doorCX_char,sc,90); if(!container.isConnected) return;
     await _mLeaveDoor(custB,PY.entryOutside); if(!container.isConnected) return;
-    // 片付け（客退出後）
-    await _clearIndoor();
+    // 片付け（客退出後）。済んだら席は空席に戻る
+    await _clearIndoor(seat);
+    _seatFree(seat,custB);
   }
 
   // ── テラス来客（逐次） ──
-  async function _runTerraceVisit(){
+  // pre: 席が確保済みで呼ばれたとき(店内が満席でテラスの席へ振り替えられたとき)。入店前の待ち・席の確保は済んでいる
+  async function _runTerraceVisit(pre){
     if(!tWrap||!custT) return;
-    const useL=Math.random()>0.5;
-    const seatX=useL?TPX.chairL:TPX.chairR;
-    const foodEl=useL?foodTL:foodTR;
-
-    // 店内でレジ注文
-    custB.style.transition='none';
-    _mSetPos(custB,PX.doorCX_char,PY.entryOutside,sc);
-    custB.style.opacity='0'; custB.style.zIndex='11';
-    _mFace(custB,'right'); _mSit(custB,false);
-    st._bAtReg=false;
-    await _mDelay(4000+Math.random()*4000); if(!container.isConnected) return;
+    let seat=pre||null;
+    if(!seat){
+      // 店内でレジ注文
+      custB.style.transition='none';
+      _mSetPos(custB,PX.doorCX_char,PY.entryOutside,sc);
+      custB.style.opacity='0'; custB.style.zIndex='11';
+      _mFace(custB,'right'); _mSit(custB,false);
+      st._bAtReg=false;
+      await _mDelay(4000+Math.random()*4000); if(!container.isConnected) return;
+      // 席を注文の前に確保(左右はランダム=従来どおり。テラスが満席で店内に空席があれば店内)
+      seat=await _seatReserveWait(st,custB,'terrace',Math.random()>0.5?0:1); if(!seat||!container.isConnected) return;
+      if(seat.kind==='indoor') return _runIndoorVisit(seat);
+    }
+    const useL=seat.side==='L';
+    const seatX=seat.x;
+    const foodEl=seat.food;
     await _mEnterDoor(custB,PY.floor,'11'); if(!container.isConnected) return;
-    await _mWalkTo(custB,PX.counterCust-8,sc,88); if(!container.isConnected) return;
+    const _okQ=await _rqGoAndWait(st,custB,PX.counterCust-8,88); if(!container.isConnected) return;   // レジ行列: 順番を取って並ぶ(満員なら待ち、待ちきれなければ購入せず退店。確保した席は返す)
+    if(!_okQ){ _seatFree(seat,custB); await _mWalkTo(custB,PX.doorCX_char,sc,88); if(!container.isConnected) return; await _mLeaveDoor(custB,PY.entryOutside); return; }
     _mFace(custB,'right');
     // みどり在勤時：他の接客が終わるまで待機してからレジ接客フェーズを取得
     if(showStaff.midori){
@@ -5874,6 +6046,7 @@ async function _loopSeatRoute(st){
     } finally {
       if(showStaff.midori) st._midoriPhase='idle';
     }
+    _rqLeave(st,custB);
     // テラスへ退出（ドアから外へ）
     await _mWalkTo(custB,PX.doorCX_char,sc,90); if(!container.isConnected) return;
     await _mLeaveDoor(custB,PY.entryOutside); if(!container.isConnected) return;
@@ -5890,6 +6063,7 @@ async function _loopSeatRoute(st){
     _mFace(custT,useL?'right':'left'); _mSitSide(custT,true); // テーブル側を向いて横向き着席
     custT.style.transition='left 220ms ease,bottom 220ms ease';
     custT.style.left=(seatX*sc+(useL?SIT_OFF.L:SIT_OFF.R))+'px'; custT.style.bottom=custTB+'px';
+    _seatSet(seat,custB,'seated');
     await _mDelay(350); if(!container.isConnected) return;
     // テラス配膳（着席後）— 来客ごとにメニューから料理PNGを選択
     const _terraceFoodCls=_pickFoodClasses(st.store&&st.store.menu);
@@ -5902,14 +6076,16 @@ async function _loopSeatRoute(st){
     // 退席
     if(tWrap.isConnected){
       _mSit(custT,false); _mSetBottom(custT,custTB,220);
+      _seatSet(seat,custB,'dirty');
       custT.style.zIndex='8'; // 退席中のみ食器(7)・テーブル(4)より前面に（店内の退席客 z14 と同じ考え方）。着席中は z5 のまま
       await _mDelay(300); if(!container.isConnected) return;
       await _mWalkTo(custT,TPX.buildingExit,sc,80); if(!container.isConnected) return;
       _mSetOpacity(custT,'0',150); await _mDelay(200);
       custT.style.zIndex='5';
     }
-    // 片付け
+    // 片付け。済んだら席は空席に戻る
     await _clearTerrace(foodEl);
+    _seatFree(seat,custB);
   }
 
   // ── 物販来客1訪問（オーナーのみ時の排他制御用、_loopCustAMini 本体は変更しない） ──
@@ -5923,13 +6099,15 @@ async function _loopSeatRoute(st){
     await _mEnterDoor(custA,PY.floor,'14'); if(!container.isConnected) return;
     await _mWalkTo(custA,Math.random()>.5?PX.shelfB:PX.shelfA,sc,90); if(!container.isConnected) return;
     await _mDelay(1500+Math.random()*1500); if(!container.isConnected) return;
-    await _mWalkTo(custA,PX.counterCust,sc,85); if(!container.isConnected) return;
+    const _okQ=await _rqGoAndWait(st,custA,PX.counterCust,85); if(!container.isConnected) return;   // レジ行列: 順番を取って並ぶ(満員なら待ち、待ちきれなければ購入せず退店)
+    if(!_okQ){ await _mWalkTo(custA,PX.doorCX_char,sc,100); if(!container.isConnected) return; await _mLeaveDoor(custA,PY.entryOutside); return; }
     _mFace(custA,'right');
     const _aPh=['いらっしゃいませ！','ようこそ！','いらっしゃい♪'];
     _regBubble(_aPh[Math.floor(Math.random()*_aPh.length)]);
     st._aAtReg=true; await _mDelay(1800); if(!container.isConnected) return;
     st._aAtReg=false;
     bubble.style.opacity='0';
+    _rqLeave(st,custA);
     await _mWalkTo(custA,PX.doorCX_char,sc,100); if(!container.isConnected) return;
     await _mLeaveDoor(custA,PY.entryOutside);
   }
@@ -5973,6 +6151,7 @@ async function _loopSeatRoute(st){
     if(foodTL&&foodTL.parentNode) foodTL.remove();
     if(foodTR&&foodTR.parentNode) foodTR.remove();
     foodIn.style.opacity='0';
+    if(st.foodIn2) st.foodIn2.style.opacity='0';
     bubble.style.opacity='0';
     if((showStaff.midori||showStaff.owner)&&midori.isConnected){
       _mSetPos(midori,PX.midoriX,50,sc);
@@ -5980,6 +6159,229 @@ async function _loopSeatRoute(st){
       _mFace(midori,'left');
     }
   }
+}
+
+// ── にぎわい演出: 追加客(接客なし) ──
+// 動きは2種類(レジを使うのは6人に5人): ①入店→棚の前を2か所→入口まで歩いて退店 ②入店→棚の前を1か所→レジの行列に並ぶ→先頭で短い購入演出→入口まで歩いて退店。買い物の追加客(slot)は着席・配膳・食器には関与しない。繁盛時だけ別枠で出る「食事客」(dineSlot)は、レジで注文→店内の席(予約済み)に着席→みどりが配膳→食事→退席→みどりが片付け、まで行う(下の dineVisit)。
+// レジは「見た目だけ」(売上・実来客数・ゲーム状態には触れない)。みどり(またはオーナー)の挨拶は既存の客と同じに出し、みどり在勤時は既存の客と同じ接客ロック(_midoriPhase)を接客の間だけ取る。_aAtReg/_bAtReg は触らない。
+// 行列: 既存の客(客A・客B)と同じ共通の札(_rqJoin 等)で先着順。レジへ向かう時点で順番を取り、後から来た客は最後尾・順番は入れ替わらない。先頭になり、みどりが接客可能(_midoriPhase==='idle')なときだけ購入演出(1.1〜1.7秒)。始まったら中断せず最後まで行い、入口へ向かって退店。満員(_RQ.MAX人)なら並ばず退店。自分の番の前に Q_PATIENCE を超えたら買わずに退店(先客は抜かさない)。
+// 途中で消えない: 他キャラとの接近・経路の重なりを理由に消す処理はない(行き交う際の重なりは許容。奥行きは既存の客より4px奥・z=9)。
+// 静止時の重なりだけ避ける: ①棚の前の立ち位置(STEP刻みの複数候補)から、他キャラの居場所/行き先がSTAND_GAP以上離れたものを選ぶ(無ければ最も離れた候補) ②立ち止まっている間に他キャラの行き先が自分のすぐ上(SIDESTEP_GAP未満)になったら、別の立ち位置へ寄る(最大2回。複雑な経路探索はしない)。
+// 素材は既存の客A・客Bの画像の使い回し(色違いはCSSのfilter)。ミニチュアが作り直されたら token で古いループを止める(ループは増殖しない)。container._bustleStat は動作確認用の計数(保存しない)。
+function _ensureBustleCss(){
+  if(document.getElementById('mini-bustle-css')) return;
+  const el=document.createElement('style'); el.id='mini-bustle-css';
+  el.textContent='.mini-extra{pointer-events:none}'
+    +'.mini-extra.mini-look-1 .mini-ch-sprite{filter:brightness(.8) saturate(.85)}'
+    +'.mini-extra.mini-look-2 .mini-ch-sprite{filter:sepia(.5) brightness(1.1) saturate(1.1)}';
+  document.head.appendChild(el);
+}
+async function _loopBustleExtras(st,view){
+  const {container,sc}=st, B=_BUSTLE, PX=st.MPX, PY=st.MPY;
+  _ensureBustleCss();
+  const tok=(container._bustleTok=(container._bustleTok||0)+1);
+  const alive=()=>container.isConnected && container._bustleTok===tok;
+  const stat=container._bustleStat={visits:0,done:0,sidestep:0,regJoin:0,regBought:0,regGaveUp:0,regFull:0,dineTerr:0,dineTry:0,dineSeated:0,dineDone:0,serveMs:[],clearMs:[]};
+  container.querySelectorAll('.mini-extra').forEach(e=>e.remove());   // 同じコンテナで二重に起動された場合の古い追加客を片付ける(古いループは token で止まる)
+  const rnd=(a,b)=>a+Math.random()*(b-a);
+  const doorX=PX.doorCX_char;
+  const xOf=e=>parseFloat(e.style.left||0)/sc;
+  // 他のキャラ(既存の客・スタッフ・もう1人の追加客)の いまの位置と行き先(見えていない=opacity 0 は除く)
+  const others=me=>{ const cr=container.getBoundingClientRect(), out=[];
+    container.querySelectorAll('.mini-char').forEach(e=>{
+      if(e===me || !(parseFloat(e.style.opacity)>0)) return;
+      out.push({e, now:(e.getBoundingClientRect().left-cr.left)/sc, dst:xOf(e)});
+    });
+    return out; };
+  // 立ち位置 x の「他キャラとの近さ」= 他キャラの いま/行き先 までの最短距離
+  const clearance=(x,os)=>os.reduce((m,o)=>Math.min(m,Math.abs(o.now-x),Math.abs(o.dst-x)),999);
+  const pick=a=>a[Math.floor(Math.random()*a.length)];
+  // 棚の前の立ち位置を選ぶ: STAND_GAP以上離れた候補からランダム。無ければ最も離れた候補(完全な重なりは選ばない)。avoid=直前の位置からは離れた所を選ぶ
+  const pickSpot=(me,avoid)=>{
+    const os=others(me), all=[];
+    for(let x=B.X_MIN;x<=B.X_MAX;x+=B.STEP){ if(avoid!=null && Math.abs(x-avoid)<40) continue; all.push({x,c:clearance(x,os)}); }
+    const ok=all.filter(p=>p.c>=B.STAND_GAP);
+    if(ok.length) return pick(ok).x;
+    all.sort((p,q)=>q.c-p.c); return all[0].x; };
+  const LOOKS=['a1','b1','a2','b2'];
+  const applyLook=(el,onlyB)=>{   // onlyB: 着席する食事客は座り姿のある客B素材(b1・b2)だけから選ぶ
+    const used=[...container.querySelectorAll('.mini-extra')].filter(e=>e!==el).map(e=>e.dataset.look).concat(el.dataset.look||'');
+    const pool=LOOKS.filter(x=>!onlyB||x[0]==='b'), free=pool.filter(x=>!used.includes(x));
+    const l=pick(free.length?free:pool);
+    el.dataset.look=l;
+    el.classList.remove('mini-col-custa','mini-col-custb','mini-look-1','mini-look-2');
+    el.classList.add(l[0]==='a'?'mini-col-custa':'mini-col-custb','mini-look-'+l[1]);
+    el.firstChild.className='mini-ch-sprite '+(l[0]==='a'?'mini-sp-custa':'mini-sp-custb'); };
+  // 立ち止まって棚を見る。他キャラの行き先が自分のすぐ上になったら、別の立ち位置へ寄る(最大2回)
+  const stay=async(el,ms)=>{
+    const t0=Date.now(); let side=0;
+    while(alive() && Date.now()-t0<ms){
+      await _mDelay(150); if(!alive()) return;
+      if(side<2){
+        const me=xOf(el);
+        if(others(el).some(o=>Math.abs(o.dst-me)<B.SIDESTEP_GAP)){
+          side++; stat.sidestep++;
+          const to=pickSpot(el,me);
+          if(Math.abs(to-me)>=B.SIDESTEP_GAP){ await _mWalkTo(el,to,sc,80); if(!alive()) return; }
+        }
+      }
+    } };
+  // みどりの挨拶: 既存の客Aへの挨拶と同じ文・同じ吹き出し(位置も同じ)。表示は接客開始(先頭になって購入演出に入る時)の1回だけで、終わったら消す
+  const GREET=['いらっしゃいませ！','ようこそ！','いらっしゃい♪'];
+  const greet=()=>{ const b=st.bubble; b.style.left=((PX.midoriX-16)*sc)+'px'; b.style.bottom='98px'; b.textContent=pick(GREET); b.style.opacity='1'; };
+  // ── レジの行列(共通の札 _rqJoin/_rqSpot/_rqLeave。既存の客と同じ先着順) ──
+  // 行列に並んで購入し、レジを離れる。満員(_RQ.MAX人)のときは並ばず false(そのまま退店)。購入に入ったら中断せず最後まで行う
+  const useRegister=async(el)=>{
+    // 行列に空きがあれば、客A・客B・追加客の区別なく最後尾に並ぶ(最大 _RQ.MAX 人)。満員のときは立ち止まって待ち(待つ人どうしも先着順)、待ちきれなければ購入せず false
+    const joined=await _rqEnterLine(st,el,B.Q_FRONT,_RQ.WAIT); if(el.dataset.qw==='1') stat.regFull++;
+    if(!joined){ if(alive()) stat.regGaveUp++; return false; }
+    stat.regJoin++; el.dataset.qs='queue';
+    const t0=Date.now(); let buyT0=null, buyDur=0, bought=false, locked=false, greeted=false;
+    while(alive()){
+      const me=_rqSpot(st,el);
+      if(!me) break;                                           // 札が失効(異常時のみ)
+      const cur=xOf(el);
+      if(buyT0==null && Math.abs(me.x-cur)>=4){                // 前の客が離れたら前へ詰める(購入中は動かない)
+        await _mWalkTo(el,me.x,sc,70); if(!alive()) break;
+        _mFace(el,'right'); continue; }
+      _mFace(el,'right');
+      if(buyT0!=null){ if(Date.now()-buyT0>=buyDur){ bought=true; break; } }
+      else if(me.rank===0 && st._midoriPhase==='idle'){        // 先頭で、みどりが接客できる状態なら、接客開始: 購入演出+挨拶(行列で待っている間は出さない)
+        if(st.showStaff.midori){ st._midoriPhase='checkout'; locked=true; }   // 既存の客と同じ接客ロック(取得にawaitなし)。接客中にみどりが配膳へ出ない
+        if(st.showStaff.midori||st.showStaff.owner){ greet(); greeted=true; }
+        buyT0=Date.now(); buyDur=rnd(B.BUY[0],B.BUY[1]); el.dataset.qs='buy'; }
+      else if(Date.now()-t0>B.Q_PATIENCE) break;               // 自分の番の前に待ちきれず退店(順番は抜かさない)
+      await _mDelay(150);
+    }
+    if(greeted) st.bubble.style.opacity='0';                    // 接客が終わったら吹き出しを消す(既存の客と同じ)
+    if(locked) st._midoriPhase='idle';                          // 接客ロックを返す
+    _rqLeave(st,el); el.dataset.qs=''; if(bought) stat.regBought++; else if(alive()) stat.regGaveUp++;
+    return bought; };
+  const visit=async(el)=>{
+    stat.visits++;
+    applyLook(el);
+    const reg=Math.random()<B.REG_RATE;                       // 6人に5人がレジを使う(残りは棚を見るだけで帰る)
+    _mSetPos(el,doorX,PY.entryOutside,sc); el.style.opacity='0'; _mFace(el,'right');
+    await _mEnterDoor(el,PY.floor,'9'); if(!alive()) return;
+    let prev=null;
+    for(let n=0;n<(reg?1:2);n++){                             // 棚の前を2か所(レジを使う客は1か所)
+      const to=pickSpot(el,prev);
+      await _mWalkTo(el,to,sc,80); if(!alive()) return;
+      prev=xOf(el);
+      await stay(el,rnd(2200,3400)); if(!alive()) return;
+    }
+    if(reg){ await useRegister(el); if(!alive()) return; }
+    await _mWalkTo(el,doorX,sc,90); if(!alive()) return;    // 退店: 途中に他のキャラがいてもそのまま入口まで歩く(行き交う際の重なりは許容)
+    await _mLeaveDoor(el,PY.entryOutside); stat.done++; };
+  const slot=async(k)=>{
+    const el=_mMkEl(container,'div','mini-char mini-extra');
+    el.innerHTML='<div class="mini-ch-sprite"></div>'; el.style.zIndex='9'; el.style.opacity='0';
+    _mSetPos(el,doorX,PY.entryOutside,sc);
+    try{
+      await _mDelay(rnd(1000,3000)+k*3500);
+      while(alive()){
+        await visit(el); if(!alive()) break;
+        el.style.opacity='0'; _mSetPos(el,doorX,PY.entryOutside,sc);   // 次の訪問まで入口の外で待機(見えない)
+        const g=B.GAP[view.level]||B.GAP.normal; await _mDelay(rnd(g[0],g[1]));
+      }
+    } finally { _rqLeave(st,el); el.remove(); }
+  };
+  // ── 追加の食事客(繁盛のみ): 入店 → 棚を1か所 → 店内レジで注文 → 着席(店内かテラス) → みどりが配膳 → 食事 → 退席 → みどりが片付け ──
+  // 行き先: テラス設置時は 店内70%・テラス30%(客Bと同じ)。希望した側が満席なら、もう一方に空席があればそちらを使う。テラス未設置時は店内だけ。
+  // 席は注文の前に確保する(_seatReserve)。注文できなかった(行列が満員のまま待ちきれなかった等)ときは席を返して退店する。
+  // 配膳・片付けは客Bと同じ処理(_loopSeatRoute の _serveIndoor/_clearIndoor/_serveTerrace/_clearTerrace を席指定で使う)で、みどりの接客ロックにより1件ずつ行われる(レジ接客とも重ならない)。
+  // 食器は席ごとに別(店内=席0・席1、テラス=左・右)。座り姿のある客B素材(b1・b2)だけを使う。テラスでは、客Bのテラス用人物(custT)と同じ演出の専用人物(色違い)を人数分、テラス側に出す。買い物の追加客(slot)とは別枠で、人数にも出現間隔にも影響しない。
+  // 食事客の人数: 席の数まで(店内2席+テラス2席=客Bと合わせて最大4人。追加の食事客は最大3人)。
+  const terraceMeal=async(seat,ctx,el)=>{                     // テラスの席: 店内を出て、テラス側の専用人物で 着席→配膳→食事→退席→片付け
+    const T=st._terr; if(!T||!T.tWrap.isConnected) return;
+    if(!ctx.tEl||ctx.tEl.parentNode!==T.tWrap){
+      ctx.tEl=document.createElement('div');
+      ctx.tEl.innerHTML='<div class="mini-ch-sprite mini-sp-custb"></div>';
+      ctx.tEl.style.cssText='position:absolute;z-index:5;opacity:0;bottom:'+T.custTB+'px;left:0';
+      T.tWrap.appendChild(ctx.tEl); }
+    const tEl=ctx.tEl, useL=seat.side==='L', okT=()=>alive()&&T.tWrap.isConnected;
+    tEl.className='mini-char mini-col-custb mini-extra mini-look-'+(el.dataset.look||'b1').slice(1);   // 色違いは店内の追加客と同じ(mini-look-1/2)
+    tEl.style.transition='none'; tEl.style.left=(T.TPX.buildingExit*sc)+'px'; tEl.style.bottom=T.custTB+'px'; tEl.style.zIndex='5';
+    _mSit(tEl,false); _mFace(tEl,'right');
+    _mSetOpacity(tEl,'1',150); await _mDelay(200); if(!okT()) return;
+    await _mWalkTo(tEl,seat.x,sc,80); if(!okT()) return;
+    tEl.classList.remove('mini-walking');
+    _mFace(tEl,useL?'right':'left'); _mSitSide(tEl,true);     // テーブル側を向いて横向き着席(客Bと同じ)
+    tEl.style.transition='left 220ms ease,bottom 220ms ease';
+    tEl.style.left=(seat.x*sc+(useL?T.SIT_OFF.L:T.SIT_OFF.R))+'px'; tEl.style.bottom=T.custTB+'px';
+    _seatSet(seat,el,'seated'); stat.dineSeated++;
+    await _mDelay(350); if(!okT()) return;
+    const cls=_pickFoodClasses(st.store&&st.store.menu);
+    if(cls) _setFoodClass(seat.food,cls[0]);
+    const tS=Date.now(); await T.serve(seat.food); if(!okT()) return; stat.serveMs.push(Date.now()-tS);   // みどりが配膳(オーナーのみのときは客Bと同じく食器が出る)
+    await _mDelay(rnd(B.DINE_EAT[0],B.DINE_EAT[1])); if(!okT()) return;
+    if(cls) _setFoodClass(seat.food,cls[1]);                  // 完食: 空食器
+    _mSit(tEl,false); _mSetBottom(tEl,T.custTB,220); tEl.style.zIndex='8'; _seatSet(seat,el,'dirty');
+    await _mDelay(300); if(!okT()) return;
+    await _mWalkTo(tEl,T.TPX.buildingExit,sc,80); if(!okT()) return;
+    _mSetOpacity(tEl,'0',150); await _mDelay(200); tEl.style.zIndex='5';
+    const tC=Date.now(); await T.clear(seat.food); stat.clearMs.push(Date.now()-tC); stat.dineDone++; };   // みどりが片付け(この席の食器だけ)
+  const dineVisit=async(el,ctx)=>{
+    const wantT=!!st._terr && Math.random()<B.DINE_TERRACE;
+    // 席を注文の前に確保。店内は右の席(席1)を優先(客Bは通常 席0を使うので取り合わない)。テラスの左右はランダム。空席がなければ今回は来ない
+    const seat=_seatReserve(st,el,wantT?'terrace':'indoor',wantT?(Math.random()<0.5?0:1):1);
+    if(!seat) return false;
+    stat.dineTry++; if(seat.kind==='terrace') stat.dineTerr++;
+    applyLook(el,true);
+    _mSetPos(el,doorX,PY.entryOutside,sc); el.style.opacity='0'; _mFace(el,'right');
+    await _mEnterDoor(el,PY.floor,'9'); if(!alive()) return true;
+    const to=pickSpot(el,null);                                // 棚の前を1か所(レジを使う追加客と同じ)
+    await _mWalkTo(el,to,sc,80); if(!alive()) return true;
+    await stay(el,rnd(2200,3400)); if(!alive()) return true;
+    // 行列が満員のときは useRegister の中で待つ(席は確保済み。待ちきれなければ注文せず、下で席を返して退店する)
+    const ordered=await useRegister(el); if(!alive()) return true;   // レジで注文(買い物の追加客と同じ先着順の行列・みどりの挨拶・接客ロック)
+    const mine=ordered && seat.by===el;                        // 席の確保が(異常で)取り消されていなければ着席へ
+    if(mine && seat.kind==='indoor'){
+      el.style.zIndex='14';                                    // カウンターの前を通る(客Bと同じ)
+      await _mWalkTo(el,seat.x-8,sc,80); if(!alive()) return true;
+      await _mWalkTo(el,seat.x,sc,40); if(!alive()) return true;
+      if(seat.chair) seat.chair.style.zIndex='14';
+      el.classList.remove('mini-walking');
+      el.style.zIndex='8'; _mFace(el,'left'); _mSit(el,true); _mSetBottom(el,PY.eatinSit,250);
+      _seatSet(seat,el,'seated'); stat.dineSeated++;
+      await _mDelay(350); if(!alive()) return true;
+      const cls=_pickFoodClasses(st.store&&st.store.menu);
+      if(cls) _setFoodClass(seat.food,cls[0]);
+      const tS=Date.now(); await st._serveIndoor(seat); if(!alive()) return true; stat.serveMs.push(Date.now()-tS);   // みどりが配膳(オーナーのみのときは客Bと同じく食器が出る)
+      await _mDelay(rnd(B.DINE_EAT[0],B.DINE_EAT[1])); if(!alive()) return true;
+      if(cls) _setFoodClass(seat.food,cls[1]);                 // 完食: 空食器
+      _mSit(el,false); _mSetBottom(el,PY.floor,300); _seatSet(seat,el,'dirty');
+      await _mDelay(250); if(!alive()) return true;
+      if(seat.chair) seat.chair.style.zIndex='';
+      el.style.zIndex='14'; await _mDelay(150);
+      await _mWalkTo(el,seat.x-8,sc,50); if(!alive()) return true;
+    }
+    await _mWalkTo(el,doorX,sc,90); if(!alive()) return true;
+    await _mLeaveDoor(el,PY.entryOutside); if(!alive()) return true;
+    if(mine && seat.kind==='terrace'){ await terraceMeal(seat,ctx,el); if(!alive()) return true; }          // テラスへ(店内から出て、テラス側で食事)
+    else if(mine){ const tC=Date.now(); await st._clearIndoor(seat); stat.clearMs.push(Date.now()-tC); stat.dineDone++; }   // みどりが片付け(この席の食器だけ)
+    _seatFree(seat,el);                                        // 片付けが済んだら空席
+    return true; };
+  const dineSlot=async()=>{
+    const el=_mMkEl(container,'div','mini-char mini-extra');
+    el.innerHTML='<div class="mini-ch-sprite"></div>'; el.style.zIndex='9'; el.style.opacity='0';
+    _mSetPos(el,doorX,PY.entryOutside,sc);
+    const ctx={tEl:null};                                      // テラス側の専用人物(必要になったときに作る)
+    try{
+      await _mDelay(rnd(6000,10000));                          // 買い物の追加客より少し遅れて最初の1人
+      while(alive()){
+        if(st._seatStats && st._serveIndoor) await dineVisit(el,ctx);   // イートインの席ルートが動いていないとき(メニューなし等)は何もしない
+        if(!alive()) break;
+        el.style.opacity='0'; _mSetPos(el,doorX,PY.entryOutside,sc);
+        await _mDelay(rnd(B.DINE_GAP[0],B.DINE_GAP[1]));
+      }
+    } finally { _rqLeave(st,el); _seatsOf(st).forEach(x=>_seatFree(x,el)); if(ctx.tEl) ctx.tEl.remove(); el.remove(); }
+  };
+  for(let k=0;k<view.slots;k++) slot(k).catch(()=>{});
+  // 食事客の人数: テラス未設置=店内2席(客Bと合わせて)→追加1人・テラス設置=店内2席+テラス2席→追加3人(客Bと合わせて最大4人)
+  const hasTerr=((st.store&&st.store.upgrades)||[]).includes('テラス席設置');
+  const dineN=(view.dine>0&&hasTerr)?B.DINE_SLOTS_T[view.level]:(view.dine||0);
+  for(let k=0;k<dineN;k++) dineSlot().catch(()=>{});
 }
 
 function _startMiniAnimation(container,s){
@@ -6007,6 +6409,8 @@ function _startMiniAnimation(container,s){
   }
 
   const st=_buildMiniScene(container,showStaff,s);
+  // にぎわい演出: 実効来客数に応じて追加客(接客なし・既存ループとは独立)を出す。閑散・休業中は出さない
+  if(!isClosed){ const bv=_storeBustleView(s); if(bv.slots>0) setTimeout(()=>{ if(container.isConnected) _loopBustleExtras(st,bv).catch(()=>{}); },2500); }
   // hasEatIn=true 時は _loopSeatRoute が midori DOM を管理するため _loopMidoriMini を起動しない
   if(showStaff.midori && !hasEatIn) _loopMidoriMini(st).catch(()=>{});
   if(hasEatIn){
