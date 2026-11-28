@@ -1013,6 +1013,42 @@ function getStoreOperatingStatus(store, opts = {}){
 }
 // ─────────────────────────────────────────────────────────────────────────────
 
+// 店舗ごとの来客見込み(1日)。売上計算(calcDailyRevenue)・売上予測・ミニチュアの繁盛判定・人材タブの表示が、同じこの結果を使う。
+//   集客力   = 新規客+常連+宣伝などの臨時増(元の値は書き換えない)
+//   営業状態の補正後 = 責任者不在(縮小)=×0.8(端数切り捨て)・スタッフ方針でスタッフ不在=×0.5(端数切り捨て。臨時増は含めない) ← 先に適用
+//   来客見込み = min(営業状態の補正後, 接客能力 getStaffCapacity)  ← その後に接客能力の上限
+// 時短・昼休み・接客品質・季節・原価・人件費などの補正は、ここには含めず従来どおり売上計算側で扱う。
+// opts.forecast=true: 欠勤・応援を除いた通常配置で計算(売上予測用)。
+// 戻り値: status('closed'|'unstaffed'|'reduced'|'normal')・potential(集客力)・adjusted(営業状態の補正後)・reducedLoss(責任者不在などによる減少)・capacity(接客能力)・
+//   expected(来客見込み)・capLimited(接客能力による受け入れ制限=人手不足の人数)・usage(接客能力の使用率%)・staffState('surplus'|'fit'|'full'|'short'|'closed')・staffCount・monthlySalary
+function getStoreCustomerOutlook(s, opts = {}){
+  const forecast = opts.forecast === true;
+  const opsOpts  = forecast ? { _unavail:[], _support:null } : {};
+  const staff    = (G.staff || []).filter(st => st.store === s.name);
+  const o = { store:s.name, status:'closed', potential:0, adjusted:0, reducedLoss:0, capacity:getStaffCapacity(s, opsOpts), expected:0, capLimited:0, usage:0,
+              staffState:'closed', staffCount:getAvailableStaffForStore(s, opsOpts).length, monthlySalary:staff.reduce((a,st) => a + (st.salary||0), 0) };
+  const policy = s.policy || 'owner';
+  if(!s.isOpen || policy === 'closed') return o;
+  const base = (s.newCustomers||s.customers) + (s.regulars||0);
+  let potential, adjusted, status;
+  if(policy === 'staff' && staff.length === 0){
+    status = 'unstaffed'; potential = base; adjusted = Math.floor(base * 0.5);           // スタッフなしでスタッフ方針 → 半分
+  } else {
+    if(s._tempClosed) return o;
+    const ops = getStoreOperatingStatus(s, opsOpts);
+    if(ops.status === 'closed') return o;
+    const td = (G.year-1)*360 + (G.month-1)*30 + G.day;
+    const bonus = (G._tempCustBonuses||[]).filter(b => td <= b.endDay).reduce((sum,b) => sum + (Number(b.amount)||0), 0);
+    status = ops.status; potential = base + bonus;
+    adjusted = ops.status === 'reduced' ? Math.floor(potential * 0.80) : potential;     // REDUCED=責任者不在で客数80%
+  }
+  o.status = status; o.potential = potential; o.adjusted = adjusted; o.reducedLoss = potential - adjusted;
+  o.expected = Math.min(adjusted, o.capacity); o.capLimited = Math.max(0, adjusted - o.capacity);
+  o.usage = o.capacity > 0 ? Math.round(o.expected / o.capacity * 100) : 0;
+  o.staffState = o.capLimited > 0 ? 'short' : o.usage >= 100 ? 'full' : o.usage >= 60 ? 'fit' : 'surplus';
+  return o;
+}
+
 // options.forecast=true: staffUnavailableToday / ownerSupportStoreToday を除外した通常配置で計算。
 // 月次予測・資金繰り・AI判断など将来推計用。デフォルト（引数なし）は当日実態を使う。
 function calcDailyRevenue(options = {}){
@@ -1029,10 +1065,10 @@ function calcDailyRevenue(options = {}){
     }
     if(policy === 'staff' && !hasStaff){
       // スタッフなしでスタッフ方針 → 半額
-      const cHalf = (s.newCustomers||s.customers) + (s.regulars||0);
+      const _nHalf = getStoreCustomerOutlook(s, { forecast:_forecast }).expected;   // 半分にした客数と接客能力の小さい方
       const up2 = s.unitPrice || 700;
-      rev += Math.floor(cHalf * 0.5) * up2 + (s.monthlyBonus||0)/30;
-      const _ingHalf = s.dailyPrepCost != null ? (s.dailyPrepCost + Math.floor(cHalf*0.5)*(s.ingredientCostPerCustomer||0)) : (s.ingredientCost||0); // Balance v0.2-model-1
+      rev += _nHalf * up2 + (s.monthlyBonus||0)/30;
+      const _ingHalf = s.dailyPrepCost != null ? (s.dailyPrepCost + _nHalf*(s.ingredientCostPerCustomer||0)) : (s.ingredientCost||0); // Balance v0.2-model-1
       exp += _ingHalf + Math.round(s.rent/30); totalIngCost += _ingHalf;
       return;
     }
@@ -1044,14 +1080,11 @@ function calcDailyRevenue(options = {}){
       exp += Math.round(s.rent/30); // 人員不足による当日閉店：家賃のみ
       return;
     }
-    const _opsMult = _ops.status === 'reduced' ? 0.80 : 1.0; // REDUCED=責任者不在で対応可能客数80%（staffMultとは別概念）
     let revMult = 1;
     if(s._shortHours) revMult *= 0.70;
     if(s._lunchPause) revMult *= 0.80;
-    const _td = (G.year-1)*360 + (G.month-1)*30 + G.day;
-    const _custBonus = (G._tempCustBonuses||[]).filter(b => _td <= b.endDay).reduce((sum,b) => sum+b.amount, 0);
-    const cTotal = (s.newCustomers||s.customers) + (s.regulars||0) + _custBonus;
-    const effectiveC = _opsMult < 1.0 ? Math.floor(cTotal * _opsMult) : cTotal; // REDUCED時のみ客数80%。元stateは不変。
+    // 来客見込み = 営業状態の補正(REDUCED=責任者不在で客数80%)の後に、店舗の接客能力で頭打ち。集客力(元のstate)は書き換えない。
+    const effectiveC = getStoreCustomerOutlook(s, { forecast:_forecast }).expected;
     const up = s.unitPrice || 700;
     // ── スタッフ負担・満足度 → 接客品質 → 売上補正 ──
     let staffMult = 1.0;
@@ -5013,9 +5046,10 @@ function _bustleLevel(s){
 
 // ── にぎわい演出(追加客)の判定 ──
 // 表示専用: 売上・実来客数・セーブには触れない(ゲームの値は読み取るだけ)。既存の _bustleLevel(0〜4)・既存の客ループとは独立。
-// 実効来客数 = calcDailyRevenue と同じ入力(新規客+常連+宣伝などの臨時増)に、当日の営業状態(責任者不在=縮小0.8・スタッフ方針でスタッフ不在=半分・時短0.7・昼休み0.8)を反映した値
+// 実効来客数 = getStoreCustomerOutlook(売上計算と同じ来客見込み: 営業状態の補正→接客能力の上限)に、時短0.7・昼休み0.8を反映した値
+// 繁盛度(来客見込みに基づく)と人員不足(集客力が接客能力を超えている=shortage)は別の状態。オーナー一人営業は接客能力が最大20人なので「繁盛」にはならない
 const _BUSTLE={
-  NORMAL_MIN:8, BUSY_MIN:18,                        // 実効来客数: 7以下=閑散 / 8〜17=通常 / 18以上=繁盛
+  NORMAL_MIN:8, BUSY_MIN:21,                        // 実効来客数: 7以下=閑散 / 8〜20=通常 / 21以上=繁盛(一人営業の接客能力20の次)
   SLOTS:{ quiet:0, normal:1, busy:3 },              // 追加客の最大人数(閑散0・通常1・繁盛3。画面全体では既存の客2人+追加3人=最大5人。レジの行列は客A・客B・追加客の区別なく先着順で最大4人 _RQ.MAX。満員のときは待ち、待ちきれなければ購入せず退店)
   GAP:{ normal:[8000,14000], busy:[5000,11000] },   // 追加客が退店してから次に入店するまでの待ち(ms。1人あたり): 通常で約3回/分・繁盛は人数が増えた分だけ多くなる
   DINE_SLOTS:{ quiet:0, normal:0, busy:1 }, DINE_SLOTS_T:{ quiet:0, normal:0, busy:3 }, DINE_TERRACE:0.30,   // テラス設置時は3人(店内2席+テラス2席=客Bと合わせて最大4人)。行き先はテラス30%(客Bと同じ)
@@ -5029,25 +5063,19 @@ const _BUSTLE={
   STEP:6, X_MIN:38, X_MAX:150,                      // 棚の前の立ち位置の候補(基準x・6px刻み。レジ・席・みどりの動線(x≥190)には入らない)
 };
 function _storeBustleView(s){
-  const none={eff:0, level:'quiet', slots:0, dine:0}, B=_BUSTLE;
+  const none={eff:0, level:'quiet', slots:0, dine:0, capacity:0, shortage:0, staffState:'closed'}, B=_BUSTLE;
   if(!s || !s.isOpen || s.policy==='closed' || s._tempClosed) return none;
-  const base=(s.newCustomers||s.customers||0)+(s.regulars||0);
-  let eff;
-  if((s.policy||'owner')==='staff' && !(G.staff||[]).some(st=>st.store===s.name)){
-    eff=base*0.5;                                   // calcDailyRevenue と同じ: スタッフ方針でスタッフ不在は半分
-  } else {
-    const ops=getStoreOperatingStatus(s);           // 読み取りのみ
-    if(ops.status==='closed') return none;
-    const td=(G.year-1)*360+(G.month-1)*30+G.day;
-    const bonus=(G._tempCustBonuses||[]).filter(b=>td<=b.endDay).reduce((a,b)=>a+(Number(b.amount)||0),0);   // 宣伝・フォロー等の臨時増
-    eff=base+bonus;
-    if(ops.status==='reduced') eff=Math.floor(eff*0.80);
+  const ol=getStoreCustomerOutlook(s);              // 読み取りのみ(売上計算と同じ来客見込み)
+  if(ol.status==='closed') return none;
+  let eff=ol.expected;
+  if(ol.status!=='unstaffed'){                      // 従来どおり: スタッフ方針でスタッフ不在のときは時短・昼休みを掛けない
     if(s._shortHours) eff*=0.70;
     if(s._lunchPause) eff*=0.80;
   }
   eff=Math.floor(eff);
   const level=eff>=B.BUSY_MIN?'busy':eff>=B.NORMAL_MIN?'normal':'quiet';
-  return {eff, level, slots:B.SLOTS[level], dine:B.DINE_SLOTS[level]};
+  // shortage=集客力が接客能力を超えて受け入れられない人数(人員不足)・staffState=人員の状態。繁盛度(level)とは別の状態
+  return {eff, level, slots:B.SLOTS[level], dine:B.DINE_SLOTS[level], capacity:ol.capacity, shortage:ol.capLimited, staffState:ol.staffState};
 }
 
 // ── miniature DOM/animation helpers ──
@@ -13788,7 +13816,7 @@ function getMidoriSuccessRate(){
 //   0人=20・1人=33・2人=48・3人=62、4人目からは1人増えるごとに+14。みどり・田村・坂本・求人採用の一般スタッフを区別せず、人数として同等に扱う。
 // 担当店舗(staff.store)と当日の欠勤(staffUnavailableToday)を反映する(getAvailableStaffForStore と同じ)。opts={_unavail:[]} を渡すと欠勤を除いた通常配置で数える(客数の長期的な増加の上限判定用)。
 // オーナーの在店・営業方針・店長の有無は含めない(それらは getStoreOperatingStatus の縮小補正で扱う)。
-// 現時点では日次売上の計算(calcDailyRevenue)には使っていない。使うのは、イベント由来の客数増加の上限判定だけ。
+// 来客見込み(getStoreCustomerOutlook)で売上計算・予測・繁盛判定に使う。イベント由来の客数増加の上限判定にも使っている(その判定は別途確認中)。
 // みどり・田村・坂本の組み合わせでは従来の値(20/33/48/62)と同じ。
 const _STAFF_CAP={ BASE:[20,33,48,62], EXTRA:14 };
 function getStaffCapacity(store, opts={}){
@@ -18451,9 +18479,11 @@ function renderStore(){
     <button class="sel-tab ${i===si?'active':''}" onclick="G.selStore=${i};renderTab()">${st.name}</button>
   `).join('');
   const totalCust=(s.newCustomers||s.customers)+(s.regulars||0);
+  const _olStore=getStoreCustomerOutlook(s,{forecast:true});
+  const custForCalc=_olStore.status==='closed' ? totalCust : _olStore.expected;   // 営業状態の補正と接客能力を反映した来客見込み(売上計算と同じ)
   const unitP = s.unitPrice || 700;
   const dailyRev = s.isOpen && s.menu && s.menu.length > 0
-    ? Math.round(totalCust * unitP + (s.monthlyBonus||0)/30)
+    ? Math.round(custForCalc * unitP + (s.monthlyBonus||0)/30)
     : 0;
   const dailyExp=s.staffCost+s.ingredientCost+Math.round(s.rent/30)+G.staff.filter(st=>st.store===s.name).reduce((a,st)=>a+Math.round(st.salary/30),0);
   const satColor=s.satisfaction>70?'#4CAF50':s.satisfaction>45?'#FFC107':'#F44336';
@@ -18503,8 +18533,8 @@ function renderStore(){
           <div style="font-size:11px;color:var(--muted)">📍${s.region} ・ Lv.${s.level}</div>
         </div>
         ${(()=>{
-          const _sRev = s.isOpen && s.menu && s.menu.length > 0 ? Math.round(totalCust * unitP) : 0;
-          const _sCost = (s.dailyPrepCost != null ? (s.dailyPrepCost + ((s.newCustomers||s.customers||0)+(s.regulars||0))*(s.ingredientCostPerCustomer||0)) : (s.ingredientCost||0)) + Math.round(s.rent/30); // Balance v0.2-model-1
+          const _sRev = s.isOpen && s.menu && s.menu.length > 0 ? Math.round(custForCalc * unitP) : 0;
+          const _sCost = (s.dailyPrepCost != null ? (s.dailyPrepCost + custForCalc*(s.ingredientCostPerCustomer||0)) : (s.ingredientCost||0)) + Math.round(s.rent/30); // Balance v0.2-model-1
           const _sProfit = _sRev - _sCost;
           const _margin = _sRev > 0 ? _sProfit / _sRev : -1;
           const [_bc,_bt] = _margin >= 0.2 ? ['badge-g','🎉 地域の人気店'] : _margin >= 0.1 ? ['badge-g','😊 安定経営'] : _margin >= 0 ? ['badge-w','🌱 軌道に乗り始めた'] : ['badge-r','⚠ 採算ラインに届いていない'];
