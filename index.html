@@ -968,12 +968,57 @@ function calcSeasonMult(month, store) {
   return finalMult;
 }
 
+// 新規採用時の初期月給・勤務条件(スタッフ3人)。採用済みスタッフの契約給与(G.staff[].salary)とは別物で、ここを変えても既存の契約給与は変わらない。
+// 月給は30日の日割り(calcDailyRevenue)で毎日支出する。曜日別のシフト・休日管理は持たない(週の日数は表示と時給換算の目安)。
+const HIRE_TERMS = {
+  midori:  { salary:110000, hours:'9:00〜15:00',  hoursShort:'9〜15時',  days:'週4日' },
+  tamura:  { salary:110000, hours:'11:00〜17:00', hoursShort:'11〜17時', days:'週4日' },
+  sakamoto:{ salary:100000, hours:'17:00〜21:00', hoursShort:'17〜21時', days:'週5日' },
+};
+function _yen(n){ return '¥' + Math.round(n).toLocaleString(); }
+
 // ── 日次店舗運営状態ヘルパー ──────────────────────────────────────────────
+// 勤務時間帯: 坂本(type:'arubaito')は夕方(17〜21時)だけの勤務。それ以外のスタッフ(みどり・田村・求人採用)は昼の勤務。
+// 昼の接客能力・人手不足・営業状態の判定は昼の勤務者だけで行い、夕方営業は getStoreEveningOutlook で別に扱う。
+function _isEveningStaff(st){ return !!st && st.type === 'arubaito'; }
+// 人材タブ用の勤務時間帯の表示(担当時間帯・勤務時間・週の日数)。勤務時間帯の判定自体は _isEveningStaff を使う。求人採用の一般スタッフは勤務時間の設定がないため「昼の勤務」とだけ表示する
+function _staffShift(st){
+  if(_isEveningStaff(st)) return { band:'夕方担当', hours:HIRE_TERMS.sakamoto.hoursShort, days:HIRE_TERMS.sakamoto.days };
+  if(st && st.name === '佐々木みどり') return { band:'昼担当', hours:HIRE_TERMS.midori.hoursShort, days:HIRE_TERMS.midori.days };
+  if(st && (st.type === 'lunchStaff' || st.name === '田村 あかり')) return { band:'昼担当', hours:HIRE_TERMS.tamura.hoursShort, days:HIRE_TERMS.tamura.days };
+  return { band:'昼担当', hours:'昼の勤務', days:'' };
+}
+// その店舗に昼の勤務者がいるか(在籍で数える。欠勤は考慮しない)。AP負担の軽減・人手不足・スタッフ方針の判定など「昼の体制」に使う。夕方の坂本だけでは true にならない
+function _hasDayStaff(storeName){ return (G.staff || []).some(st => st.store === storeName && !_isEveningStaff(st)); }
+// ── 夕方営業の配置条件(通常の操作で「昼の勤務者0人の夕方営業店舗」を作らない)──
+// 夕方営業は、昼の営業が成り立っている店舗が営業時間を延ばす仕組み。在籍する昼の勤務者(坂本・オーナーは数えない)が最低1人必要。
+// 判定は当日の出勤ではなく所属(急病・一時欠勤は影響しない)。強制的な離脱(経営危機・独立・閉店)・既存セーブの特殊な構成には適用しない。
+function _dayStaffCount(storeName){ return (G.staff || []).filter(st => st.store === storeName && !_isEveningStaff(st)).length; }
+// 坂本を採用できない理由(採用できるなら null)。採用先は1号店(hireArubaito)
+function _eveningHireBlock(){
+  const st = G.stores && G.stores[0];
+  if(st && !_hasDayStaff(st.name)) return 'まずは昼の営業体制を整えましょう。<br>昼勤務のスタッフを1人以上配置すると、夕方営業を始められます。';
+  return null;
+}
+// 通常の異動をできない理由(異動できるなら null)。①夕方担当は昼勤務者のいない店舗へ異動できない ②夕方担当のいる店舗の最後の昼勤務者は異動できない
+function _transferBlock(staff, toStore){
+  if(!staff || !toStore || staff.store === toStore.name) return null;
+  if(_isEveningStaff(staff)){
+    if(!_hasDayStaff(toStore.name)) return `${toStore.name}には昼勤務のスタッフがいません。先に${toStore.name}へ昼のスタッフを配置してから、${staff.name}を異動してください。`;
+    return null;
+  }
+  const fromHasEvening = (G.staff || []).some(x => x.store === staff.store && _isEveningStaff(x));
+  if(fromHasEvening && _dayStaffCount(staff.store) <= 1) return `このスタッフを異動すると、${staff.store}の昼勤務スタッフがいなくなります。先に昼のスタッフを補充してください。`;
+  return null;
+}
 // 当日勤務可能なスタッフ一覧（staffUnavailableToday を除外）
 // opts._unavail: 上書き用（forecast時は[]を渡す）
+// opts.period: 'day'=昼の勤務者のみ / 'evening'=夕方の勤務者のみ / 省略=全員(従来どおり。給与・人材一覧など勤務時間帯を問わない用途)
 function getAvailableStaffForStore(store, opts = {}){
   const _unavail = '_unavail' in opts ? opts._unavail : (G.staffUnavailableToday || []);
-  return (G.staff || []).filter(st => st.store === store.name && !_unavail.includes(st.name));
+  const period = opts.period;
+  return (G.staff || []).filter(st => st.store === store.name && !_unavail.includes(st.name)
+    && (period === 'day' ? !_isEveningStaff(st) : period === 'evening' ? _isEveningStaff(st) : true));
 }
 
 // オーナーが今日その店舗にいるか（ownerSupportStoreToday が設定された日は応援先のみ）
@@ -996,7 +1041,8 @@ function getStoreOperatingStatus(store, opts = {}){
   if((store.policy || 'owner') === 'closed' || store._tempClosed || !store.isOpen){
     return { status:'closed', ownerPresent:false, managerPresent:false, availableStaff:[] };
   }
-  const availableStaff = getAvailableStaffForStore(store, opts);
+  // 昼の営業状態: 昼の勤務者だけで判定する(夕方勤務の坂本は含めない。坂本だけでオーナー不在なら昼は閉店になり、夕方営業だけが getStoreEveningOutlook で成り立つ)
+  const availableStaff = getAvailableStaffForStore(store, Object.assign({}, opts, { period:'day' }));
   const ownerPresent   = isOwnerPresentAtStore(store, opts);
   const managerPresent = availableStaff.some(st => st.title === '店長');
   let status;
@@ -1025,20 +1071,22 @@ function getStoreCustomerOutlook(s, opts = {}){
   const forecast = opts.forecast === true;
   const opsOpts  = forecast ? { _unavail:[], _support:null } : {};
   const staff    = (G.staff || []).filter(st => st.store === s.name);
-  const o = { store:s.name, status:'closed', potential:0, adjusted:0, reducedLoss:0, capacity:getStaffCapacity(s, opsOpts), expected:0, capLimited:0, usage:0,
-              staffState:'closed', staffCount:getAvailableStaffForStore(s, opsOpts).length, monthlySalary:staff.reduce((a,st) => a + (st.salary||0), 0) };
+  const base = _storeBaseCustomers(s);
+  const bonus = _storeTempBonus();
+  // 休業中も集客力(potential)・接客能力は返す(expected=0・reason=休業の理由)。休業中の売上計算にはこの値を使わない。
+  // 昼の結果: 接客能力・staffCount は昼の勤務者だけで数える(夕方勤務の坂本は含めない)。monthlySalary は坂本を含む全員分。夕方の来客見込みは getStoreEveningOutlook。
+  const o = { store:s.name, status:'closed', reason:null, potential:base+bonus, adjusted:0, reducedLoss:0, capacity:getStaffCapacity(s, opsOpts), expected:0, capLimited:0, usage:0,
+              staffState:'closed', staffCount:getAvailableStaffForStore(s, Object.assign({}, opsOpts, { period:'day' })).length, monthlySalary:staff.reduce((a,st) => a + (st.salary||0), 0) };
   const policy = s.policy || 'owner';
-  if(!s.isOpen || policy === 'closed') return o;
-  const base = (s.newCustomers||s.customers) + (s.regulars||0);
+  if(!s.isOpen){ o.reason = 'notOpen'; return o; }
+  if(policy === 'closed'){ o.reason = 'policyClosed'; return o; }
   let potential, adjusted, status;
   if(policy === 'staff' && staff.length === 0){
     status = 'unstaffed'; potential = base; adjusted = Math.floor(base * 0.5);           // スタッフなしでスタッフ方針 → 半分
   } else {
-    if(s._tempClosed) return o;
+    if(s._tempClosed){ o.reason = 'tempClosed'; return o; }
     const ops = getStoreOperatingStatus(s, opsOpts);
-    if(ops.status === 'closed') return o;
-    const td = (G.year-1)*360 + (G.month-1)*30 + G.day;
-    const bonus = (G._tempCustBonuses||[]).filter(b => td <= b.endDay).reduce((sum,b) => sum + (Number(b.amount)||0), 0);
+    if(ops.status === 'closed'){ o.reason = 'noOperator'; return o; }
     status = ops.status; potential = base + bonus;
     adjusted = ops.status === 'reduced' ? Math.floor(potential * 0.80) : potential;     // REDUCED=責任者不在で客数80%
   }
@@ -1048,14 +1096,82 @@ function getStoreCustomerOutlook(s, opts = {}){
   o.staffState = o.capLimited > 0 ? 'short' : o.usage >= 100 ? 'full' : o.usage >= 60 ? 'fit' : 'surplus';
   return o;
 }
+// 店舗の基本の集客力(新規客+常連)。新規客が0人のときは常連だけ数える(従来の「新規客0なら customers を使う」と、customers に常連が含まれるため常連を二重に数えていた)。
+// newCustomers が未設定の旧セーブは従来どおり customers を使う。
+function _storeBaseCustomers(s){
+  const nc = s.newCustomers;
+  return (nc === 0 ? 0 : (nc || s.customers)) + (s.regulars || 0);
+}
+// 宣伝・イベントによる臨時の集客増(期限内のぶん)。元の集客力は書き換えない。採用判断の見込みには含めない(getEveningHireEstimate)
+function _storeTempBonus(){
+  const td = (G.year-1)*360 + (G.month-1)*30 + G.day;
+  return (G._tempCustBonuses||[]).filter(b => td <= b.endDay).reduce((sum,b) => sum + (Number(b.amount)||0), 0);
+}
+
+// ── 夕方営業(17〜21時): 夕方勤務の坂本が勤務できる日だけ、昼とは別に営業する ──
+//   夕方の需要 = floor(max(0, 集客力 − 25) × 2/5)(整数計算)。集客力は昼と同じ(新規客+常連+宣伝などの臨時増)
+//   夕方の来客見込み = min(夕方の需要, 夕方の接客能力14人)
+//   売上 = 来客見込み × 客単価 × 季節係数(昼と同じ客単価・季節係数)。時短・昼休み・責任者不在の補正・みどり固有のstaffMult・月額ボーナスは掛けない(昼のみ)
+//   食材費 = 来客見込み × 1人あたり食材費。夕方の追加仕込み費は0円。給与は昼と同じ全員分を calcDailyRevenue が日割りで計上するのでここでは扱わない(二重計上しない)。家賃も昼のみ。
+//   営業の条件: 店舗が営業中(休業・臨時休業でない)で、夕方勤務者(坂本)が今日出勤できること。オーナー・店長の在店は問わない(責任者不在の補正なし)。未採用・欠勤・別店舗への異動中は夕方閉店。
+// opts.forecast=true: 欠勤・応援を除いた通常配置。opts.noTempBonus=true: 臨時の集客増を含めない(採用の収支見込み用)。
+// 戻り値: open・reason('notOpen'|'policyClosed'|'tempClosed'|'noEveningStaff'|'absent'|null)・potential・demand・capacity・expected・capLimited・unitPrice・seasonMult・revenue・food(円/日・端数なし)
+const _EVENING = { BASE_POT:25, RATE_NUM:2, RATE_DEN:5, CAPACITY:14, DAYS_PER_MONTH:30 };
+function _eveningDemand(potential){ return Math.floor(Math.max(0, potential - _EVENING.BASE_POT) * _EVENING.RATE_NUM / _EVENING.RATE_DEN); }
+function getStoreEveningOutlook(s, opts = {}){
+  const forecast = opts.forecast === true;
+  const base = _storeBaseCustomers(s);
+  const potential = base + (opts.noTempBonus ? 0 : _storeTempBonus());
+  const demand = _eveningDemand(potential);
+  const unitPrice = s.unitPrice || 700;
+  const o = { store:s.name, open:false, reason:null, potential, demand, capacity:_EVENING.CAPACITY, expected:0, capLimited:0, unitPrice, seasonMult:1, revenue:0, food:0 };
+  if(!s.isOpen){ o.reason = 'notOpen'; return o; }
+  if((s.policy || 'owner') === 'closed'){ o.reason = 'policyClosed'; return o; }
+  if(s._tempClosed){ o.reason = 'tempClosed'; return o; }
+  const roster = (G.staff || []).filter(st => st.store === s.name && _isEveningStaff(st));
+  if(roster.length === 0){ o.reason = 'noEveningStaff'; return o; }
+  const working = getAvailableStaffForStore(s, forecast ? { _unavail:[], period:'evening' } : { period:'evening' });
+  if(working.length === 0){ o.reason = 'absent'; return o; }
+  o.open = true;
+  o.expected = Math.min(demand, _EVENING.CAPACITY);
+  o.capLimited = Math.max(0, demand - _EVENING.CAPACITY);
+  o.seasonMult = calcSeasonMult(G.month, s);
+  o.revenue = o.expected * unitPrice * o.seasonMult;
+  o.food = o.expected * (s.ingredientCostPerCustomer || 0);
+  return o;
+}
+// 坂本を採用した場合の夕方の収支見込み(採用画面用の概算)。今月の季節係数・現在の客単価と食材費・今の集客力を使い、宣伝などの臨時増は含めない。30日=1か月。
+// 売上は月末入金、給与・食材費は日次支出。salary は新規採用の初期月給(省略時は HIRE_TERMS.sakamoto.salary)。
+function getEveningHireEstimate(s, salary){
+  s = s || (G.stores || [])[0];
+  if(!s) return null;
+  const sal = salary != null ? salary : HIRE_TERMS.sakamoto.salary;
+  const potential = _storeBaseCustomers(s);
+  const demand = _eveningDemand(potential);
+  const expected = Math.min(demand, _EVENING.CAPACITY);
+  const unitPrice = s.unitPrice || 700;
+  const seasonMult = calcSeasonMult(G.month, s);
+  const D = _EVENING.DAYS_PER_MONTH;
+  const revenueDay = expected * unitPrice * seasonMult;
+  const foodDay = expected * (s.ingredientCostPerCustomer || 0);
+  const monthRevenue = Math.round(revenueDay * D), monthFood = Math.round(foodDay * D), monthSalary = sal;   // 実際の給与は日割り(月給÷30を四捨五入)で毎日支出する。月額の表示は月給そのまま
+  return { potential, demand, expected, capLimited:Math.max(0, demand - _EVENING.CAPACITY), unitPrice, seasonMult, salary:sal, month:G.month,
+           monthRevenue, monthFood, monthSalary, monthProfit: monthRevenue - monthFood - monthSalary };
+}
+
+// 全店舗の1日の来客見込みの合計(通常の人員配置。各店舗の getStoreCustomerOutlook と同じ前提)。過去の実績ではなく見込み
+function _totalExpectedCustomers(){ return (G.stores||[]).reduce((a,st) => a + getStoreCustomerOutlook(st, { forecast:true }).expected + getStoreEveningOutlook(st, { forecast:true }).expected, 0); }   // 昼+夕方の実効来客見込み(夕方が閉店なら0)
 
 // options.forecast=true: staffUnavailableToday / ownerSupportStoreToday を除外した通常配置で計算。
 // 月次予測・資金繰り・AI判断など将来推計用。デフォルト（引数なし）は当日実態を使う。
+// options.storeName: その店舗だけを計算する(アパートの収支は含めず、給与はその店舗の担当スタッフ分)。店舗タブの利益/日・店舗ごとの日次粗利が全体と同じ計算結果を使うための指定。
 function calcDailyRevenue(options = {}){
   const _forecast = options.forecast === true;
   const _opsOpts  = _forecast ? { _unavail: [], _support: null } : {};
+  const _onlyName = options.storeName || null;
+  const _stores   = _onlyName ? G.stores.filter(x => x.name === _onlyName) : G.stores;
   let rev=0, exp=0, totalIngCost=0; // Balance v0.2-model-1: track ingredient cost separately
-  G.stores.forEach(s=>{
+  _stores.forEach(s=>{
     if(!s.isOpen){ exp += Math.round(s.rent/30); return; }
     const policy = s.policy || 'owner';
     const hasStaff = G.staff.some(st => st.store === s.name);
@@ -1112,12 +1228,26 @@ function calcDailyRevenue(options = {}){
     const _dailyIngredient = s.dailyPrepCost != null ? (s.dailyPrepCost + effectiveC*(s.ingredientCostPerCustomer||0)) : (s.ingredientCost||0); // Balance v0.2-model-1
     exp += _dailyIngredient + Math.round(s.rent/30); totalIngCost += _dailyIngredient;
   });
-  G.buildings.forEach(b=>{
-    b.rooms.filter(r=>r.tenant).forEach(r=>rev+=Math.round(r.rent/30));
-    exp += Math.round(b.monthlyMaintenance/30);
+  // 夕方営業(坂本が勤務できる店舗): 昼とは別に、売上=夕方の来客見込み×客単価×季節係数・食材費=来客見込み×1人あたり食材費を加える。
+  // 給与は下で全員分を日割りで計上済み・家賃/月額ボーナス/追加仕込みは昼のみなので二重計上しない。昼が閉店でも夕方は独立して判定する。
+  let evRev = 0, evFood = 0;
+  _stores.forEach(s=>{
+    const ev = getStoreEveningOutlook(s, { forecast:_forecast });
+    if(!ev.open) return;
+    rev += ev.revenue; exp += ev.food; totalIngCost += ev.food;
+    evRev += ev.revenue; evFood += ev.food;
   });
-  exp += G.staff.reduce((s,st)=>s+Math.round(st.salary/30),0);
-  return {rev:Math.round(rev), exp:Math.round(exp), profit:Math.round(rev-exp), ingredientCost:Math.round(totalIngCost)}; // Balance v0.2-model-1
+  const _storeRev = rev;   // 店舗の売上(昼+夕方)。ここまでに加えたのは店舗分だけ(アパートの家賃収入は下で加える)
+  if(!_onlyName){
+    G.buildings.forEach(b=>{
+      b.rooms.filter(r=>r.tenant).forEach(r=>rev+=Math.round(r.rent/30));
+      exp += Math.round(b.monthlyMaintenance/30);
+    });
+  }
+  exp += (_onlyName ? G.staff.filter(st => st.store === _onlyName) : G.staff).reduce((s,st)=>s+Math.round(st.salary/30),0);
+  // storeRev=店舗の売上(昼+夕方・アパート除く)、eveningRev/eveningFood=そのうち夕方営業の売上/食材費(店舗タブ・日次表示が同じ結果を使う)
+  return {rev:Math.round(rev), exp:Math.round(exp), profit:Math.round(rev-exp), ingredientCost:Math.round(totalIngCost), // Balance v0.2-model-1
+          storeRev:Math.round(_storeRev), eveningRev:Math.round(evRev), eveningFood:Math.round(evFood)};
 }
 function toggleLargeText(){
   const on = document.body.classList.toggle('large-text');
@@ -1226,7 +1356,7 @@ function addHistory(icon, text){
 // storeにスタッフがいるとその関連APコストが0になる
 function getApCost(baseCost, storeIdx){
   if(storeIdx !== undefined){
-    const hasStaff = G.staff.some(s => s.store === G.stores[storeIdx]?.name);
+    const hasStaff = _hasDayStaff(G.stores[storeIdx]?.name);   // 昼の勤務者がいるときだけAP負担が軽くなる(夕方の坂本だけでは軽くならない)
     if(hasStaff) return 0;
   }
   return baseCost;
@@ -2841,7 +2971,7 @@ function advanceDay(){
     if(!s.isOpen || !s.menu || !s.menu.length) return;
     const policy = s.policy || 'owner';
     const _unavail = G.staffUnavailableToday || [];
-    const hasStaff = G.staff.some(st => st.store === s.name && !_unavail.includes(st.name));
+    const hasStaff = G.staff.some(st => st.store === s.name && !_isEveningStaff(st) && !_unavail.includes(st.name));   // 昼の勤務者(坂本は夕方勤務のため含めない)
     if(policy === 'owner'){
       s.servedToday = true;
     } else if(policy === 'staff' && hasStaff){ s.servedToday = true; }
@@ -2886,7 +3016,9 @@ function advanceDay(){
     if(G.tut.daysAdvanced>=1) tutCompleteStep('advance');
     if(G.tut.daysAdvanced>=3) tutCheckMission('advance');
   }
-  const {rev,exp,profit,ingredientCost:_dailyIngCost}=calcDailyRevenue();
+  const _dayCalc = calcDailyRevenue();
+  const {rev,exp,profit,ingredientCost:_dailyIngCost}=_dayCalc;
+  _lastDayStoreRev = _dayCalc.storeRev;   // 日次の売上表示(showDayFlash)用。保存しない一時値
   // キャッシュフロー分離：固定費は即日現金から引く、売上は月末に入金
   G.money -= exp;
   G.receivables += rev;
@@ -3047,12 +3179,15 @@ function advanceDay(){
   }
 }
 
+// 直近の日次処理で計算した店舗の売上(昼+夕方・アパート除く)。showDayFlash の表示に使う保存しない一時値(セーブ構造は変えない)
+let _lastDayStoreRev = null;
 function showDayFlash(){
   if(!G.started) return;
   const s = G.stores[0];
   if(!s || !s.isOpen || !s.menu || !s.menu.length) return;
-  const customers = s.customers || 0;
-  const rev = Math.round(customers * (s.unitPrice||700));
+  // 売上は営業計算(calcDailyRevenue)の結果をそのまま使う: 接客能力の上限・季節・夕方営業を反映。計算の無い場合(読み込み直後など)は営業計算から求め直す
+  const rev = Number.isFinite(_lastDayStoreRev) ? _lastDayStoreRev : calcDailyRevenue({forecast:true}).storeRev;
+  const customers = (getStoreCustomerOutlook(s, {forecast:true}).expected || 0) + (getStoreEveningOutlook(s, {forecast:true}).expected || 0);
   if(rev <= 0) return;
   // たまに客の一言を表示（約30%の確率）
   const _dayVoices = ['ありがとうございました','また来ますね','おにぎりください','ギフトですか？','舞昆、おいしい！','またここに来ます'];
@@ -4845,6 +4980,49 @@ function _ensureMiniCss(){
   st.textContent=`
 .mini-container{position:relative;overflow:hidden;border-radius:6px;image-rendering:pixelated}
 
+/* === 昼/夕方の切替(ミニチュア上部の独立した操作行) === */
+.mini-wrap{position:relative}
+.mini-period{display:flex;align-items:center;gap:8px;margin:0 0 6px}
+.mini-period-label{font-size:11px;color:var(--muted);white-space:nowrap}
+.mini-period-seg{display:flex;flex:1;border:1.5px solid var(--border);border-radius:10px;overflow:hidden;background:#fff}
+.mini-period button{flex:1;border:0;background:#fff;color:var(--muted);padding:7px 6px;font-size:12px;font-family:inherit;cursor:pointer;line-height:1.2;font-weight:500}
+.mini-period button+button{border-left:1.5px solid var(--border)}
+.mini-period button.on{background:var(--gr);color:#fff;font-weight:700}
+.mini-period button.on.eve{background:#4a4378}
+
+/* === 夕方(17〜21時)の店内・店外 ===
+   営業中: 壁・床・天井・家具は昼と同じ色のまま(わずかに暖色寄りのクリーム)。暖かさはペンダントライトの灯りで表現し、窓の外とテラスの夕暮れとの明暗差で夕方を出す。
+   閉店中: 灯りを消し、青みのある落ち着いた色に。画面全体に暗いフィルターはかけない */
+.mini-evening.mini-eve-open .mini-bg-wall-upper{background:#f3e4c4}
+.mini-evening.mini-eve-open .mini-bg-wall-lower{background:#eedcb8}
+.mini-evening.mini-eve-closed .mini-bg-ceiling{background:linear-gradient(to bottom,#4a3a2a 0%,#5a4630 55%,#4e3c28 100%)}
+.mini-evening.mini-eve-closed .mini-bg-wall-upper{background:#a89c88}
+.mini-evening.mini-eve-closed .mini-bg-wall-lower{background:#9a8e78}
+.mini-evening.mini-eve-closed .mini-bg-floor{background:linear-gradient(to bottom,#8a6a3e 0%,#7a5c34 60%,#6c502c 100%)}
+.mini-evening.mini-eve-closed .mini-bg-floor::after{background:transparent}
+.mini-eve-tint{position:absolute;inset:0;z-index:25;pointer-events:none;background:linear-gradient(to bottom,rgba(60,66,130,.20),rgba(90,60,110,.12))}
+.mini-lamp-cord{position:absolute;top:22px;width:1px;height:11px;background:#4a3418;z-index:3}
+.mini-lamp-shade{position:absolute;top:32px;width:15px;height:8px;margin-left:-7px;border-radius:8px 8px 2px 2px;background:#d9cfb2;box-shadow:inset 0 -2px 0 rgba(90,70,40,.18);z-index:3}
+.mini-eve-closed .mini-lamp-shade{background:#8c8474}
+.mini-eve-open .mini-lamp-shade{background:#ffd873;box-shadow:0 2px 6px 1px rgba(255,214,120,.65)}
+.mini-window{position:absolute;left:10px;top:30px;width:30px;height:36px;z-index:2;border:2px solid #6a4820;border-radius:2px;box-shadow:inset 0 0 0 1px rgba(255,255,255,.18),0 1px 2px rgba(0,0,0,.3);background:linear-gradient(to bottom,#78bde8 0%,#a9d6f2 55%,#dff0fa 100%)}
+.mini-evening .mini-window{background:linear-gradient(to bottom,#2a3170 0%,#7a4f93 45%,#d98a6a 80%,#f2b070 100%)}
+.mini-window::before{content:'';position:absolute;left:50%;top:0;bottom:0;width:2px;margin-left:-1px;background:#6a4820}
+.mini-window::after{content:'';position:absolute;top:50%;left:0;right:0;height:2px;margin-top:-1px;background:#6a4820}
+.mini-evening.mini-eve-closed .mini-window{background:linear-gradient(to bottom,#1c2150 0%,#4a3a70 50%,#80587a 85%,#a07a6a 100%)}
+.mini-eve-closedlabel{position:absolute;left:50%;top:84px;transform:translateX(-50%);z-index:30;padding:4px 12px;border-radius:99px;background:rgba(40,36,64,.82);color:#f4ecd8;font-size:11px;text-align:center;white-space:nowrap;line-height:1.35}
+.mini-eve-closedlabel small{display:block;font-size:9px;opacity:.8}
+/* テラス(店の外): 遠景・屋外は青紫の夕暮れ。デッキ・家具・植木は昼のまま。営業中は店内から暖かい明かりが漏れる */
+.mini-terrace-wrap.mini-eve-terrace{background:radial-gradient(ellipse 50% 30% at 18% 60%,rgba(70,110,90,.28) 0%,transparent 100%),radial-gradient(ellipse 38% 22% at 82% 52%,rgba(70,110,90,.18) 0%,transparent 100%),linear-gradient(to bottom,#504e92 0%,#6764a6 55%,#8078b0 100%)}
+.mini-terrace-wrap.mini-eve-terrace:not(.mini-eve-open){background:radial-gradient(ellipse 50% 30% at 18% 60%,rgba(60,90,80,.25) 0%,transparent 100%),radial-gradient(ellipse 38% 22% at 82% 52%,rgba(60,90,80,.16) 0%,transparent 100%),linear-gradient(to bottom,#3f3d7a 0%,#524f8c 55%,#675f96 100%)}
+.mini-garden-light{position:absolute;width:8px;height:20px;margin-left:-4px;z-index:3;pointer-events:none}
+.mini-garden-light-post{position:absolute;left:3px;top:8px;width:2px;height:12px;background:#4a4034}
+.mini-garden-light-head{position:absolute;left:0;top:1px;width:8px;height:8px;border-radius:3px 3px 2px 2px;background:#d6cdb4;border:1px solid #6a5a40}
+.mini-garden-light-pool{position:absolute;left:-18px;top:14px;width:44px;height:12px;border-radius:50%;background:radial-gradient(ellipse at 50% 50%,rgba(255,214,130,.32) 0%,rgba(255,214,130,0) 70%);opacity:0}
+.mini-terrace-wrap.mini-eve-open .mini-garden-light-head{background:#ffd873;border-color:#b8863a;box-shadow:0 0 5px 2px rgba(255,214,120,.7)}
+.mini-terrace-wrap.mini-eve-open .mini-garden-light-pool{opacity:1}
+.mini-terrace-wrap.mini-eve-terrace.mini-eve-open::after{content:'';position:absolute;left:0;right:0;top:14px;height:34px;z-index:1;pointer-events:none;background:linear-gradient(to bottom,rgba(255,206,130,.42) 0%,rgba(255,206,130,0) 100%)}
+
 /* === 背景 === */
 .mini-bg-ceiling{position:absolute;top:0;left:0;right:0;height:22px;z-index:1;background:linear-gradient(to bottom,#8c6030 0%,#a87840 55%,#9a7038 100%);border-bottom:3px solid #7a5228}
 .mini-bg-ceiling::after{content:'';position:absolute;inset:0;background:repeating-linear-gradient(90deg,rgba(0,0,0,.14) 0,rgba(0,0,0,.14) 2px,transparent 2px,transparent 52px,rgba(0,0,0,.09) 52px,rgba(0,0,0,.09) 54px)}
@@ -4916,6 +5094,9 @@ function _ensureMiniCss(){
 .mini-ch-sprite{display:block;width:30px;height:46px;background-repeat:no-repeat;image-rendering:pixelated}
 /* みどり: 3コマ素材(1コマ目=立ち姿、2・3コマ目=歩行)。全コマ人物高さ82px・足元y=89で統一済み(既存midori.pngは未使用のまま保持) */
 .mini-sp-midori{background-image:url(assets/miniature/chars/midori_3frames_180x92_game_ready.png);background-size:90px 46px;background-position:0 0}
+/* 田村・坂本: みどりと同じ形式(180x92・3コマ・人物高さ82px・足元y=89)。素材は右向き(みどり・客Aは左向き)のため、向きの反転は _mFace が el.dataset.nat==='r' を見て行う */
+.mini-sp-tamura{background-image:url(assets/miniature/chars/tamura_3frames_180x92_game_ready.png);background-size:90px 46px;background-position:0 0}
+.mini-sp-sakamoto{background-image:url(assets/miniature/chars/sakamoto_3frames_180x92_game_ready.png);background-size:90px 46px;background-position:0 0}
 .mini-sp-owner{}
 .mini-sp-custa {background-image:url(assets/miniature/chars/cust_a.png);background-size:90px 46px;background-position:0 0}
 .mini-sp-custb {background-image:url(assets/miniature/chars/cust_b_5frames_300x92.png);background-size:180px 55.2px;background-position:-72px 0;
@@ -4927,7 +5108,9 @@ function _ensureMiniCss(){
 .mini-char.mini-bobbing .mini-ch-sprite{animation:mini-spritebob 1.15s ease-in-out infinite}
 @keyframes mini-walk-cycle{from{background-position:-30px 0}to{background-position:-90px 0}}
 @keyframes mini-walk-cycle-b{from{background-position:-36px 0}to{background-position:-108px 0}}
-.mini-char.mini-walking .mini-ch-sprite.mini-sp-midori{animation:mini-walk-cycle 0.55s steps(2,end) infinite;will-change:background-position}
+.mini-char.mini-walking .mini-ch-sprite.mini-sp-midori,
+.mini-char.mini-walking .mini-ch-sprite.mini-sp-tamura,
+.mini-char.mini-walking .mini-ch-sprite.mini-sp-sakamoto{animation:mini-walk-cycle 0.55s steps(2,end) infinite;will-change:background-position}
 .mini-char.mini-walking .mini-ch-sprite.mini-sp-custa{animation:mini-walk-cycle 0.55s steps(2,end) infinite;transform:scaleX(-1);will-change:background-position}
 .mini-char.mini-walking .mini-ch-sprite.mini-sp-custb{animation:mini-walk-cycle-b 0.55s steps(2,end) infinite;will-change:background-position}
 .mini-char.mini-sitting .mini-ch-sprite.mini-sp-custb{background-position:-108px 0;animation:none}
@@ -5062,20 +5245,24 @@ const _BUSTLE={
   Q_PATIENCE:40000, BUY:[1100,1700],                // 自分の番が来る前に待ちきれず退店する上限(ms。順番は抜かさない)・先頭での購入演出の長さ(ms)
   STEP:6, X_MIN:38, X_MAX:150,                      // 棚の前の立ち位置の候補(基準x・6px刻み。レジ・席・みどりの動線(x≥190)には入らない)
 };
-function _storeBustleView(s){
-  const none={eff:0, level:'quiet', slots:0, dine:0, capacity:0, shortage:0, staffState:'closed'}, B=_BUSTLE;
-  if(!s || !s.isOpen || s.policy==='closed' || s._tempClosed) return none;
-  const ol=getStoreCustomerOutlook(s);              // 読み取りのみ(売上計算と同じ来客見込み)
-  if(ol.status==='closed') return none;
-  let eff=ol.expected;
-  if(ol.status!=='unstaffed'){                      // 従来どおり: スタッフ方針でスタッフ不在のときは時短・昼休みを掛けない
+// 繁盛度の判定(来客見込みから)。opts は getStoreCustomerOutlook と同じ: ミニチュアは当日の状態・人材タブは {forecast:true}(通常の人員配置)
+function _bustleOf(s, opts = {}){
+  const B=_BUSTLE, ol=getStoreCustomerOutlook(s, opts);
+  let eff = ol.status==='closed' ? 0 : ol.expected;
+  if(ol.status==='normal' || ol.status==='reduced'){   // 従来どおり: スタッフ方針でスタッフ不在のときは時短・昼休みを掛けない
     if(s._shortHours) eff*=0.70;
     if(s._lunchPause) eff*=0.80;
   }
   eff=Math.floor(eff);
-  const level=eff>=B.BUSY_MIN?'busy':eff>=B.NORMAL_MIN?'normal':'quiet';
+  return { eff, level: eff>=B.BUSY_MIN?'busy':eff>=B.NORMAL_MIN?'normal':'quiet', outlook: ol };
+}
+function _storeBustleView(s){
+  const none={eff:0, level:'quiet', slots:0, dine:0, capacity:0, shortage:0, staffState:'closed'}, B=_BUSTLE;
+  if(!s || !s.isOpen || s.policy==='closed' || s._tempClosed) return none;
+  const bo=_bustleOf(s), ol=bo.outlook;               // 読み取りのみ(売上計算と同じ来客見込み)
+  if(ol.status==='closed') return none;
   // shortage=集客力が接客能力を超えて受け入れられない人数(人員不足)・staffState=人員の状態。繁盛度(level)とは別の状態
-  return {eff, level, slots:B.SLOTS[level], dine:B.DINE_SLOTS[level], capacity:ol.capacity, shortage:ol.capLimited, staffState:ol.staffState};
+  return {eff:bo.eff, level:bo.level, slots:B.SLOTS[bo.level], dine:B.DINE_SLOTS[bo.level], capacity:ol.capacity, shortage:ol.capLimited, staffState:ol.staffState};
 }
 
 // ── miniature DOM/animation helpers ──
@@ -5120,9 +5307,11 @@ function _mSetOpacity(el,v,dur){
 
 function _mFace(el,dir){
   // PNG chars face LEFT by default; right=flip, left=no-flip
-  el.style.transform=dir==='right'?'scaleX(-1)':'scaleX(1)';
+  // 素材が右向きの人物(田村・坂本。el.dataset.nat==='r')は逆: 右向き=反転なし、左向き=反転
+  const flip=(el.dataset.nat==='r')?(dir==='left'):(dir==='right');
+  el.style.transform=flip?'scaleX(-1)':'scaleX(1)';
   const lbl=el.querySelector('.mini-label');
-  if(lbl) lbl.style.transform=dir==='right'
+  if(lbl) lbl.style.transform=flip
     ?'translateX(-50%) scaleX(-1)'
     :'translateX(-50%) scaleX(1)';
 }
@@ -5243,6 +5432,7 @@ function _buildMiniScene(container,showStaff,store){
   const MPX={
     offLeft:-30,door:14,doorCX:22,doorCX_char:11,shelfA:70,shelfB:128,counterCust:172,midoriX:204,
     eatinTable:262,eatinTableW:72,eatinChairLeft:266,eatinChairRight:300,custBSeatX:263,   // 机72px(262〜334)・椅子2脚(間隔34px)。席1の着席位置は椅子-3(席0と同じ)=297
+    hallX:232,   // ホール担当(田村)の待機位置: カウンター右前の床。レジ行列(x≤172)・席(x≥258)・みどり(x=204・段の上)のどれにも重ならない
   };
   const MPY={floor:36,eatinSit:42,entryOutside:8};
 
@@ -5251,6 +5441,12 @@ function _buildMiniScene(container,showStaff,store){
   _mMkEl(container,'div','mini-bg-dado');
   _mMkEl(container,'div','mini-bg-wall-lower');
   _mMkEl(container,'div','mini-bg-floor');
+  // 設備(昼夕共通): 窓と吊り照明3基。昼夕で変わるのは窓の外の色と灯りの点灯だけ(昼=明るい空・消灯 / 夕方営業=夕暮れ・点灯 / 閉店=夕暮れ・消灯)
+  _mMkEl(container,'div','mini-window');
+  [96,228,304].forEach(x=>{
+    _mMkEl(container,'div','mini-lamp-cord',{left:S(x)});
+    _mMkEl(container,'div','mini-lamp-shade',{left:S(x)});
+  });
   _mMkEl(container,'div','mini-door-frame');
   _mMkEl(container,'div','mini-door');
   _mMkEl(container,'div','mini-noren').innerHTML=
@@ -5333,22 +5529,31 @@ function _buildMiniScene(container,showStaff,store){
 
   function mkChar(colorCls,label,zIdx){
     const c=_mMkEl(container,'div','mini-char '+colorCls);
-    const spMap={'mini-col-midori':'mini-sp-midori','mini-col-owner':'mini-sp-owner','mini-col-custa':'mini-sp-custa','mini-col-custb':'mini-sp-custb'};
+    const spMap={'mini-col-midori':'mini-sp-midori','mini-col-tamura':'mini-sp-tamura','mini-col-sakamoto':'mini-sp-sakamoto','mini-col-owner':'mini-sp-owner','mini-col-custa':'mini-sp-custa','mini-col-custb':'mini-sp-custb'};
     const spCls=spMap[colorCls]||'mini-sp-midori';
     c.innerHTML=`<div class="mini-ch-sprite ${spCls}"></div><span class="mini-label">${label}</span>`;
+    if(colorCls==='mini-col-tamura'||colorCls==='mini-col-sakamoto') c.dataset.nat='r';   // 素材が右向き(_mFace が反転を逆にする)
     c.style.zIndex=zIdx;
     c.style.opacity='0';
     return c;
   }
 
-  // staff at register (みどり or owner, depending on showStaff)
-  const staffCls  = showStaff.owner ? 'mini-col-owner' : 'mini-col-midori';
-  const staffLabel= showStaff.owner ? 'オーナー' : 'みどり';
+  // staff at register (みどり or owner, depending on showStaff)。みどりが不在で田村だけが勤務しているときは、田村がレジ担当(showStaff.front==='tamura')
+  const staffCls  = showStaff.owner ? 'mini-col-owner' : (showStaff.front==='tamura' ? 'mini-col-tamura' : 'mini-col-midori');
+  const staffLabel= showStaff.owner ? 'オーナー' : (showStaff.front==='tamura' ? '田村' : 'みどり');
   const midori=mkChar(staffCls,staffLabel,'10');
   if(showStaff.midori||showStaff.owner){
     _mSetPos(midori,MPX.midoriX,50,sc);
     midori.style.opacity='1';
     _mFace(midori,'left');
+  }
+  // ホール担当(田村): みどりと同じ店舗に勤務しているときだけ。店内の床(カウンター右前)で待機し、配膳・片付けを受け持つ(レジ接客はみどり)
+  let tamura=null;
+  if(showStaff.tamura){
+    tamura=mkChar('mini-col-tamura','田村','15');
+    _mSetPos(tamura,MPX.hallX,MPY.floor,sc);
+    tamura.style.opacity='1';
+    _mFace(tamura,'left');   // 待機中は入口側(左)を向く(みどりと同じ)。移動中の向きは _mWalkTo が移動方向で決める
   }
 
   const custA=mkChar('mini-col-custa','客A','14');
@@ -5470,6 +5675,16 @@ function _buildMiniScene(container,showStaff,store){
     }
     mkPlant(48); mkPlant(264);
 
+    // ガーデンライト(低い置き型・左右1基ずつ。植木の外側=人の動線・テーブル・椅子・食器の外。昼=消灯 / 夕方営業=暖色に点灯 / 閉店=消灯)
+    function mkGardenLight(x){
+      const g = document.createElement('div');
+      g.className = 'mini-garden-light';
+      g.style.cssText = `left:${S(x)};top:${_flTop-20}px`;
+      g.innerHTML = '<div class="mini-garden-light-pool"></div><div class="mini-garden-light-post"></div><div class="mini-garden-light-head"></div>';
+      tWrap.appendChild(g);
+    }
+    mkGardenLight(24); mkGardenLight(312);
+
     // 店舗コンテナの親に追加（既存テラスがあれば置換）
     const _parent = container.parentNode;
     if(_parent){
@@ -5482,7 +5697,8 @@ function _buildMiniScene(container,showStaff,store){
   // 新商品POP: たもぎ茸舞昆専用画像待ちのため一時保留
   // 注: 商品の解放日(G.productUnlockDays)は、この版では記録していない（開発版にのみある記録処理は未導入）
 
-  return {container,sc,midori,custA,custB,bubble,ch1,ch2,MPX,MPY,showStaff,foodIn,foodIn2,store,_aAtReg:false,_bAtReg:false,_midoriPhase:'idle'};
+  // _midoriPhase=レジ担当の接客ロック(田村が別にいなければ配膳・片付けも同じロック) / _hallPhase=ホール担当(田村)の配膳・片付けロック
+  return {container,sc,midori,tamura,custA,custB,bubble,ch1,ch2,MPX,MPY,showStaff,foodIn,foodIn2,store,_aAtReg:false,_bAtReg:false,_midoriPhase:'idle',_hallPhase:'idle'};
 }
 
 // ── animation loops — exit when container leaves DOM ──
@@ -5748,7 +5964,18 @@ async function _loopSeatRoute(st){
   const foodTB=64;
 
   // テラス用DOM（tWrap内）
-  let custT=null,staffT=null,foodTL=null,foodTR=null;
+  let custT=null,staffT=null,tamuraT=null,foodTL=null,foodTR=null;
+  // テラス側の人物(店内から出て来たスタッフの代わりに出す): 素材の向き・見た目を店内の人物に合わせる
+  const _mkStaffT=(kind)=>{
+    const t=document.createElement('div');
+    t.className='mini-char mini-col-'+kind;
+    t.innerHTML='<div class="mini-ch-sprite mini-sp-'+kind+'"></div>';
+    if(kind==='tamura') t.dataset.nat='r';
+    // z8: 食器(z7)より前面。同値(7)だと DOM 後順の食器が手前に描かれ、左席配膳でスタッフが食器の奥に入った
+    t.style.cssText=`position:absolute;z-index:8;opacity:0;bottom:${staffTB}px;left:${TPX.buildingExit*sc}px`;
+    tWrap.appendChild(t);
+    return t;
+  };
   if(tWrap){
     custT=document.createElement('div');
     custT.className='mini-char mini-col-custb';
@@ -5758,23 +5985,25 @@ async function _loopSeatRoute(st){
 
     // staffT: みどり在勤時のみ（テラス配膳ハンドオフ用スプライトコピー）
     if(showStaff.midori){
-      staffT=document.createElement('div');
-      staffT.className='mini-char mini-col-midori';
-      staffT.innerHTML='<div class="mini-ch-sprite mini-sp-midori"></div>';
-      // z8: 食器(z7)より前面。同値(7)だと DOM 後順の食器が手前に描かれ、左席配膳でみどりが食器の奥に入った
-      staffT.style.cssText=`position:absolute;z-index:8;opacity:0;bottom:${staffTB}px;left:${TPX.buildingExit*sc}px`;
-      tWrap.appendChild(staffT);
+      staffT=_mkStaffT(showStaff.front==='tamura'?'tamura':'midori');   // レジ担当(みどり。みどり不在で田村だけなら田村)
+    }
+    if(showStaff.tamura){
+      tamuraT=_mkStaffT('tamura');                                      // ホール担当の田村(みどりと同じ店舗にいるときだけ)
     }
 
     // テラス食器（左右椅子ごと）
+    // 食器素材は幅32px固定(sc で拡縮しない)。旧配置は左右の間隔が16px(×sc)で、2皿が約15〜20px重なっていた。
+    // 机の中心(x=157)に左右対称に、皿の間隔を素材幅+2px=34px(店内の2皿と同じ。px固定なので画面幅によらず重ならない)で並べる。机幅54(×sc)より皿2枚(66px)がわずかに広いので左右に数pxはみ出す
+    const _fcx=157*sc;
     foodTL=document.createElement('div');
     foodTL.className='mini-food';
-    foodTL.style.cssText=`bottom:${foodTB}px;left:${(130+8)*sc}px`;
+    // 描画順: 食器は机の上(机z4・DOM後順)に出し、着席客(z5)より奥に置く。CSS既定のz7だと着席客の頭・体の上に皿が描かれた。退席中の客(z8)・スタッフ(z8)は従来どおり食器より前面
+    foodTL.style.cssText=`bottom:${foodTB}px;left:${_fcx-33}px;z-index:4`;
     tWrap.appendChild(foodTL);
 
     foodTR=document.createElement('div');
     foodTR.className='mini-food';
-    foodTR.style.cssText=`bottom:${foodTB}px;left:${(130+24)*sc}px`;
+    foodTR.style.cssText=`bottom:${foodTB}px;left:${_fcx+1}px;z-index:4`;
     tWrap.appendChild(foodTR);
   }
 
@@ -5807,11 +6036,73 @@ async function _loopSeatRoute(st){
     bubble.style.opacity='1';
   }
 
+  // ── ホール担当(田村)の配膳・片付け ──
+  // みどりと田村が同じ店舗にいるときだけ使う(st.tamura がある)。田村は自分のロック _hallPhase で動くため、レジのみどり(_midoriPhase)は田村の配膳・片付け中も接客を続けられる。
+  // 田村が未採用・欠勤・別店舗のときは st.tamura がなく、従来どおりレジのスタッフ(みどり or 田村だけ)が1本のロック _midoriPhase で兼ねる(下の既存の処理)。
+  // 田村の待機位置は店内の床(PX.hallX)。店内は床の上を席まで歩く(みどりのように段を降りない)。ロックは finally で必ず返す(中断・再描画でも残らない)
+  async function _hallIndoor(kind,food,x){
+    const T=st.tamura;
+    while(st._hallPhase!=='idle'){ await _mDelay(200); if(!container.isConnected) return; }
+    st._hallPhase=kind==='serve'?'serving':'clearing';                // 待ちの後、awaitなしで取得(同じ田村が2つの仕事を同時に始めない)
+    try{
+      _mFace(T,'right');
+      await _mWalkTo(T,x,sc,80); if(!container.isConnected) return;
+      if(kind==='serve'){ _mFace(T,'left'); food.style.opacity='1'; await _mDelay(350); }
+      else { food.style.opacity='0'; await _mDelay(300); }
+      if(!container.isConnected) return;
+      st._hallPhase='return';
+      await _mWalkTo(T,PX.hallX,sc,80); if(!container.isConnected) return;
+      _mFace(T,'left');   // 待機位置に戻ったら入口側を向く
+    } finally {
+      if(kind==='clear') _setFoodClass(food,null);                    // 次の来客に備えてPNGクラスをリセット
+      st._hallPhase='idle';
+    }
+  }
+  // テラスはみどりと同じハンドオフ方式(店内の人物が入口で消え、テラス側の人物が出る→配膳/片付け→戻る)。店内の田村が戻るまで _hallPhase を保持
+  async function _hallTerrace(kind,foodEl){
+    const T=st.tamura, TT=tamuraT, serve=kind==='serve';
+    if(!TT){ foodEl.style.opacity=serve?'1':'0'; if(!serve) _setFoodClass(foodEl,null); return; }
+    while(st._hallPhase!=='idle'){ await _mDelay(200); if(!container.isConnected||!tWrap.isConnected) return; }
+    st._hallPhase=serve?'serving':'clearing';
+    try{
+      _mFace(T,'left');
+      await _mWalkTo(T,PX.doorCX_char+10,sc,110); if(!container.isConnected||!tWrap.isConnected) return;
+      _mSetOpacity(T,'0',180); await _mDelay(220);
+      if(!container.isConnected||!tWrap.isConnected) return;
+      TT.style.transition='none';
+      TT.style.left=(TPX.buildingExit*sc)+'px';
+      TT.style.bottom=staffTB+'px';
+      _mSetOpacity(TT,'1',180); await _mDelay(220);
+      if(!tWrap.isConnected||!container.isConnected) return;
+      _mFace(TT,'right');
+      await _mWalkTo(TT,tblServeX,sc,85); if(!tWrap.isConnected||!container.isConnected) return;
+      foodEl.style.opacity=serve?'1':'0';
+      await _mDelay(serve?350:300); if(!tWrap.isConnected||!container.isConnected) return;
+      _mFace(TT,'left');
+      await _mWalkTo(TT,TPX.buildingExit,sc,85); if(!tWrap.isConnected||!container.isConnected) return;
+      _mSetOpacity(TT,'0',180); await _mDelay(220);
+      st._hallPhase='return';
+      if(!container.isConnected) return;
+      T.style.transition='none';
+      _mSetPos(T,PX.doorCX_char+10,PY.floor,sc);
+      _mSetOpacity(T,'1',180); await _mDelay(220);
+      if(!container.isConnected) return;
+      _mFace(T,'right');
+      await _mWalkTo(T,PX.hallX,sc,110);
+      if(!container.isConnected) return;
+      _mFace(T,'left');   // 待機位置に戻ったら入口側を向く
+    } finally {
+      if(!serve) _setFoodClass(foodEl,null);                          // 次の来客に備えてPNGクラスをリセット
+      st._hallPhase='idle';
+    }
+  }
+
   // ── 店内配膳 ──
   // seat: 席(省略時は席0=従来どおり)。席ごとに食器と配膳位置を変える
   async function _serveIndoor(seat){
     if(!container.isConnected) return;
     const food=seat?seat.food:foodIn, serveX=seat?seat.serveX:286;
+    if(st.tamura){ await _hallIndoor('serve',food,serveX); return; }   // 田村がいればホール担当が配膳(レジのみどりは接客を継続)
     if(showStaff.midori){
       // 客Aの会計中など、みどりが別の接客をしていれば空くまで待機
       while(st._midoriPhase!=='idle'){ await _mDelay(200); if(!container.isConnected) return; }
@@ -5849,6 +6140,7 @@ async function _loopSeatRoute(st){
   async function _clearIndoor(seat){
     if(!container.isConnected) return;
     const food=seat?seat.food:foodIn, clearX=seat?seat.clearX:258;
+    if(st.tamura){ await _hallIndoor('clear',food,clearX); return; }   // 田村がいればホール担当が片付け
     if(showStaff.midori){
       while(st._midoriPhase!=='idle'){ await _mDelay(200); if(!container.isConnected) return; }
       st._midoriPhase='clearing';
@@ -5882,6 +6174,7 @@ async function _loopSeatRoute(st){
   // ── テラス配膳（ハンドオフ方式） ──
   async function _serveTerrace(foodEl){
     if(!container.isConnected||!tWrap||!tWrap.isConnected) return;
+    if(st.tamura){ await _hallTerrace('serve',foodEl); return; }       // 田村がいればホール担当が配膳
     if(showStaff.midori&&staffT){
       while(st._midoriPhase!=='idle'){ await _mDelay(200); if(!container.isConnected||!tWrap.isConnected) return; }
       st._midoriPhase='serving';
@@ -5929,6 +6222,7 @@ async function _loopSeatRoute(st){
   // ── テラス片付け（ハンドオフ方式） ──
   async function _clearTerrace(foodEl){
     if(!container.isConnected||!tWrap||!tWrap.isConnected) return;
+    if(st.tamura){ await _hallTerrace('clear',foodEl); return; }       // 田村がいればホール担当が片付け
     if(showStaff.midori&&staffT){
       while(st._midoriPhase!=='idle'){ await _mDelay(200); if(!container.isConnected||!tWrap.isConnected) return; }
       st._midoriPhase='clearing';
@@ -6176,6 +6470,7 @@ async function _loopSeatRoute(st){
     // 店舗切り替え・再描画時のDOM復元
     if(custT&&custT.parentNode) custT.remove();
     if(staffT&&staffT.parentNode) staffT.remove();
+    if(tamuraT&&tamuraT.parentNode) tamuraT.remove();
     if(foodTL&&foodTL.parentNode) foodTL.remove();
     if(foodTR&&foodTR.parentNode) foodTR.remove();
     foodIn.style.opacity='0';
@@ -6186,6 +6481,12 @@ async function _loopSeatRoute(st){
       midori.style.opacity='1';
       _mFace(midori,'left');
     }
+    if(st.tamura&&st.tamura.isConnected){
+      _mSetPos(st.tamura,PX.hallX,PY.floor,sc);
+      st.tamura.style.opacity='1';
+      _mFace(st.tamura,'left');   // 待機位置(入口側を向く)
+    }
+    st._hallPhase='idle';
   }
 }
 
@@ -6418,12 +6719,18 @@ function _startMiniAnimation(container,s){
   const unavail=G.staffUnavailableToday||[];
   const assigned=(G.staff||[]).filter(st=>st.store===s.name&&!unavail.includes(st.name));
   const midoriStaff=assigned.find(st=>st.name==='佐々木みどり');
+  // 田村(昼スタッフ): 担当店舗にいて今日出勤している場合だけ表示(未採用・他店舗・欠勤中は assigned に入らない)
+  const tamuraStaff=assigned.find(st=>st.type==='lunchStaff'||st.name==='田村 あかり');
   const ownerHere=isOwnerPresentAtStore(s);
-  const showMidori=!!midoriStaff;
+  // showStaff.midori は「レジ担当のスタッフがいる」の意味(従来はみどりのみ)。みどりが不在で田村だけなら田村がレジ・配膳・片付けを兼ねる(従来のみどり一人と同じ動作)
+  const showMidori=!!midoriStaff||!!tamuraStaff;
   const showOwner=ownerHere&&(s.policy==='owner'||!showMidori);
-  const showStaff={midori:showMidori,owner:showOwner&&!showMidori};
-
-  const isClosed=!s.isOpen||s.policy==='closed'||s._tempClosed;
+  // front: レジ担当の見た目('midori'|'tamura')・tamura: みどりと田村が同じ店舗にいるときだけ、田村がホール担当(配膳・片付け)として別に立つ
+  // 昼の営業状態は売上計算と同じ判定(getStoreCustomerOutlook)を使う。休業・臨時休業に加え、昼の勤務者もオーナーも不在で昼が閉店のときも閉店として扱う(客・スタッフを出さない)
+  const isClosed=!s.isOpen||s.policy==='closed'||s._tempClosed||getStoreCustomerOutlook(s).status==='closed';
+  const showStaff=isClosed
+    ? {midori:false,owner:false,front:null,tamura:false}
+    : {midori:showMidori,owner:showOwner&&!showMidori,front:midoriStaff?'midori':(tamuraStaff?'tamura':null),tamura:!!(midoriStaff&&tamuraStaff)};
   const bustle=isClosed?0:_bustleLevel(s);
   const hasEatIn=!isClosed&&_hasEatInMenu(s);
   const hasTerrace=!isClosed&&((s.upgrades)||[]).includes('テラス席設置');
@@ -6433,7 +6740,7 @@ function _startMiniAnimation(container,s){
     Object.assign(ov.style,{position:'absolute',inset:'0',zIndex:'50',
       background:s.isOpen?'rgba(0,0,0,.35)':'rgba(0,0,0,.6)',
       display:'flex',alignItems:'center',justifyContent:'center',borderRadius:'6px'});
-    ov.innerHTML=`<span style="color:#fff;font-size:11px;opacity:.9">${s.isOpen?'🔒 本日休業':'🔒 閉店中'}</span>`;
+    ov.innerHTML=`<span style="color:#fff;font-size:11px;opacity:.9">${(s.isOpen&&(s.policy==='closed'||s._tempClosed))?'🔒 本日休業':'🔒 閉店中'}</span>`;
   }
 
   const st=_buildMiniScene(container,showStaff,s);
@@ -6459,17 +6766,253 @@ function _startMiniAnimation(container,s){
   }
 }
 
+// ══════════════════════════════════════════════════════════════
+// 昼/夕方の表示切替(ミニチュアの表示操作だけ。ゲームの状態・AP・日数・売上・セーブには一切影響しない)
+//   _miniPeriod: 店舗名 → 'day'|'evening'(保存しない・既定は昼)。切替は、ミニチュアの容器を作り直すだけで行う
+//   (旧容器をDOMから外すと、既存の各ループは container.isConnected / alive() で止まる。行列・席・食器などの状態は場面ごとの st に閉じていて持ち越されない)
+const _miniPeriod = {};
+let _miniUidSeq = 0;
+function _miniPeriodOf(s){ return (s && _miniPeriod[s.name] === 'evening') ? 'evening' : 'day'; }
+function _miniBlockInner(s){
+  const si = (G.stores || []).indexOf(s), p = _miniPeriodOf(s);
+  return `<div class="mini-period" role="group" aria-label="表示する時間帯">
+      <span class="mini-period-label">時間帯</span>
+      <div class="mini-period-seg">
+        <button class="${p==='day'?'on':''}" aria-pressed="${p==='day'}" onclick="setMiniPeriod(${si},'day')">☀ 昼</button>
+        <button class="${p==='evening'?'on eve':''}" aria-pressed="${p==='evening'}" onclick="setMiniPeriod(${si},'evening')">🌙 夕方</button>
+      </div>
+    </div>
+    ${_renderStoreMiniature(s)}`;
+}
+function _renderStoreMiniatureBlock(s){
+  if(!s) return '';
+  const si = (G.stores || []).indexOf(s);
+  return `<div class="mini-wrap" id="mini-wrap-${si}">${_miniBlockInner(s)}</div>`;
+}
+function setMiniPeriod(si, period){
+  const s = (G.stores || [])[si]; if(!s) return;
+  const next = period === 'evening' ? 'evening' : 'day';
+  if(_miniPeriodOf(s) === next) return;
+  _miniPeriod[s.name] = next;
+  const wrap = document.getElementById('mini-wrap-' + si);
+  if(!wrap) return;
+  wrap.innerHTML = _miniBlockInner(s);   // 旧容器(客・スタッフ・吹き出し・食器・テラス)ごと破棄して作り直す
+}
+
+// 夕方(17〜21時)の店内表示。営業状態は getStoreEveningOutlook の結果をそのまま使う(ミニチュア側に独立した判定は持たない)。
+//   営業中: 暖色の照明・窓の外は夕暮れ・坂本がレジ付近に立つ(暫定。歩行・接客・配膳・片付けは次の工程)。昼のスタッフ(みどり・あかり)・客・吹き出し・食器は出さない。
+//   閉店中: 灯りを消し、人物を出さず、「閉店中」と理由を表示する。
+function _startMiniEvening(container,s){
+  container.innerHTML='';
+  const eve=getStoreEveningOutlook(s);   // 当日の実態(坂本の欠勤・休業を反映)
+  const open=!!eve.open;
+  const st=_buildMiniScene(container,{midori:false,owner:false,front:null,tamura:false},s);   // 背景・棚・カウンター・席などは昼と同じ素材。人物は全員非表示のまま
+  container.classList.add('mini-evening', open?'mini-eve-open':'mini-eve-closed');
+  const sc=st.sc;
+  if(open){
+    const sak=_mMkEl(container,'div','mini-char mini-col-sakamoto');
+    sak.innerHTML='<div class="mini-ch-sprite mini-sp-sakamoto"></div><span class="mini-label">坂本</span>';
+    sak.dataset.nat='r';   // 素材が右向き(_mFace が反転を逆にする)
+    sak.style.zIndex='10';
+    _mSetPos(sak,st.MPX.midoriX,50,sc);   // みどりと同じレジ付近の立ち位置
+    _mFace(sak,'left');
+    st.sak=sak; st._sakPhase='idle'; st._sakWant=0;
+    // 夕方の来客・接客・配膳・片付け(昼の処理は使わない夕方専用ループ。来客見込みは getStoreEveningOutlook の値)
+    setTimeout(()=>{ if(container.isConnected) _loopEvening(st,eve).catch(()=>{}); },1200);
+  } else {
+    _mMkEl(container,'div','mini-eve-tint');
+    const why=({noEveningStaff:'夕方担当スタッフ未採用',absent:'本日は担当者がお休み',policyClosed:'休業中',tempClosed:'休業中',notOpen:'店舗は閉店中'})[eve.reason]||'';
+    _mMkEl(container,'div','mini-eve-closedlabel').innerHTML='🌙 閉店中'+(why?`<small>${why}</small>`:'');
+  }
+  // テラス(店の外)は夕暮れ〜夜の色に。営業中は店内からの暖かい明かり
+  const tw=container.parentNode&&container.parentNode.querySelector('.mini-terrace-wrap');
+  if(tw){ tw.classList.add('mini-eve-terrace'); if(open) tw.classList.add('mini-eve-open'); }
+}
+
+// ══════════════════════════════════════════════════════════════
+// 夕方営業(17〜21時)のミニチュア: 坂本が一人で接客する営業風景(表示専用。売上・実来客数・AP・セーブ・ゲームの値には一切触れない)
+//   営業状態・来客見込みは getStoreEveningOutlook の結果をそのまま使う(ミニチュア側に独立した営業判定・需要計算は持たない)。昼の処理(_loopSeatRoute など)は一切呼ばず、
+//   昼と共通の「小さな部品」(歩行 _mWalkTo・入退店 _mEnterDoor/_mLeaveDoor・レジ行列 _rqEnterLine/_rqSpot・席 _seatReserve 等・食器 _setFoodClass)だけを再利用する。
+//   にぎわい段階(夕方の実効来客見込み): 0人=来客なし / 1〜3=閑散 / 4〜8=通常 / 9〜14=繁盛。入店の回数は経営計算の客数とは独立した視覚表現。
+//   設定値の根拠:
+//     ・同時に店内にいる買い物客の数(SLOTS): 閑散1・通常2・繁盛3。昼の繁盛(既存の客2人+追加客3人+食事客)ほどは増やさず、レジ行列は最大でも買い物客3人+食事客1人=4人(_RQ.MAX)に収まる。
+//     ・入店の間隔(GAP。退店してから同じ枠の次の客が入るまでの待ち): 1回の来店(入店→棚→レジ→退店)が約15〜25秒なので、閑散は 約1.4回/分(1人しか居ない静かな店)・通常は 約4回/分・繁盛は 約6〜7回/分(レジ前に待ちができる程度)になり、段階ごとの違いが見て分かる。
+//     ・イートイン(EAT_GAP): 昼の客Bの店内利用は約1.1〜1.5回/分。夕方はその約20%(約0.3回/分=3〜4分に1人)。店内の席だけを使い、同時着席は1人(食事客は1人だけ)。テラスは使わない。メニューが無ければ発生しない(昼と同じ _hasEatInMenu)。
+//   坂本の業務は1つずつ(_sakPhase のロック: idle→checkout/serving/clearing→return→idle)。接客中は配膳・片付けに出ない/配膳中は次のレジ接客を始めない(客は待つ)。配膳・片付けの依頼(_sakWant)があれば、新しいレジ接客より先に受ける(業務が永久に滞留しない)。
+//   ミニチュアが作り直されたら(切替・タブ移動・再描画)、token と isConnected で全ての待ち・ループが止まる。行列・席・食器・吹き出しは場面(st)と容器に閉じていて持ち越されない。
+const _EVE={
+  SLOTS:{ quiet:1, normal:2, busy:3 },
+  GAP:{ quiet:[20000,34000], normal:[9000,15000], busy:[5000,9000] },
+  FIRST:[1500,3500], FIRST_STEP:3500,
+  EAT_GAP:[130000,230000], EAT_FIRST:0.4, EAT_MEAL:[3200,5700],
+  SERVE:[1500,2000], REG_RATE:5/6,
+  Q_FRONT:168, Q_PATIENCE:30000,
+  X_MIN:38, X_MAX:150, STEP:6, STAND_GAP:16,
+};
+function _eveLevelOf(expected){ return expected>=9?'busy':expected>=4?'normal':expected>=1?'quiet':'none'; }
+
+async function _loopEvening(st,eve){
+  const {container,sc,bubble,sak}=st, C=_EVE, PX=st.MPX, PY=st.MPY, store=st.store;
+  _ensureBustleCss();
+  const tok=(container._eveTok=(container._eveTok||0)+1);
+  const alive=()=>container.isConnected && container._eveTok===tok;
+  const level=_eveLevelOf(eve.expected);
+  const stat=container._eveStat={level,expected:eve.expected,entries:0,bought:0,gaveUp:0,eatVisits:0,served:0,cleared:0,maxInside:0,maxQueue:0,maxSeated:0,lockViol:0,terraceSeen:0,sakWalking:0,t0:Date.now()};
+  st._sakPhase='idle'; st._sakWant=0;
+  if(level==='none') return;                                   // 来客なし: 坂本がレジで待機するだけ
+  const rnd=(a,b)=>a+Math.random()*(b-a), pick=a=>a[Math.floor(Math.random()*a.length)];
+  const xOf=e=>parseFloat(e.style.left||0)/sc, doorX=PX.doorCX_char;
+  const others=me=>{ const cr=container.getBoundingClientRect(), out=[];
+    container.querySelectorAll('.mini-char').forEach(e=>{ if(e===me || !(parseFloat(e.style.opacity)>0)) return;
+      out.push({now:(e.getBoundingClientRect().left-cr.left)/sc, dst:xOf(e)}); });
+    return out; };
+  const clearance=(x,os)=>os.reduce((m,o)=>Math.min(m,Math.abs(o.now-x),Math.abs(o.dst-x)),999);
+  const pickSpot=(me,avoid)=>{ const os=others(me), all=[];
+    for(let x=C.X_MIN;x<=C.X_MAX;x+=C.STEP){ if(avoid!=null && Math.abs(x-avoid)<40) continue; all.push({x,c:clearance(x,os)}); }
+    const ok=all.filter(p=>p.c>=C.STAND_GAP); if(ok.length) return pick(ok).x;
+    all.sort((p,q)=>q.c-p.c); return all[0].x; };
+  const LOOKS=['a1','b1','a2','b2'];
+  const applyLook=el=>{ const used=[...container.querySelectorAll('.mini-extra')].filter(e=>e!==el).map(e=>e.dataset.look);
+    const free=LOOKS.filter(x=>!used.includes(x)), l=pick(free.length?free:LOOKS);
+    el.dataset.look=l; el.classList.remove('mini-col-custa','mini-col-custb','mini-look-1','mini-look-2');
+    el.classList.add(l[0]==='a'?'mini-col-custa':'mini-col-custb','mini-look-'+l[1]);
+    el.firstChild.className='mini-ch-sprite '+(l[0]==='a'?'mini-sp-custa':'mini-sp-custb'); };
+
+  // ── 坂本の業務(1つずつ): レジ接客 / 配膳 / 片付け。ロックの取得は待ちの直後に await なしで行う ──
+  const takeLock=kind=>{ if(st._sakPhase!=='idle') stat.lockViol++; st._sakPhase=kind; };
+  const sakBack=async()=>{   // 配膳・片付けの帰り道: 客席側の床(x=248)→段差を上がってレジへ
+    st._sakPhase='return';
+    await _mWalkTo(sak,248,sc,80); if(!alive()) return;
+    sak.style.zIndex='10'; _mSetBottom(sak,50,260); await _mDelay(300); if(!alive()) return;
+    _mFace(sak,'left'); await _mWalkTo(sak,PX.midoriX,sc,90); if(!alive()) return;
+    _mFace(sak,'left'); };
+  const sakJob=async(kind,seat)=>{
+    st._sakWant++;
+    while(st._sakPhase!=='idle'){ await _mDelay(200); if(!alive()){ st._sakWant--; return; } }
+    st._sakWant--; takeLock(kind==='serve'?'serving':'clearing');
+    try{
+      const food=seat.food, x=kind==='serve'?seat.serveX:seat.clearX;
+      _mFace(sak,'right'); await _mWalkTo(sak,248,sc,90); if(!alive()) return;
+      sak.style.zIndex='15'; _mSetBottom(sak,PY.floor,260); await _mDelay(300); if(!alive()) return;   // 段差を降りて客席へ
+      await _mWalkTo(sak,x,sc,80); if(!alive()) return;
+      if(kind==='serve'){ _mFace(sak,'left'); food.style.opacity='1'; await _mDelay(350); stat.served++; }
+      else { food.style.opacity='0'; await _mDelay(300); stat.cleared++; }
+      if(!alive()) return;
+      await sakBack();
+    } finally {
+      sak.style.zIndex='10';
+      if(kind==='clear') _setFoodClass(seat.food,null);
+      st._sakPhase='idle';
+    } };
+
+  // ── レジ(先着順の行列。共通の札 _rqEnterLine/_rqSpot/_rqLeave) ──
+  // 先頭になり、坂本が手すき(idle)で配膳・片付けの依頼も無いときだけ接客開始(挨拶+会計)。始まったら中断せず最後まで行う。行列で待っている間は挨拶を出さない。
+  const GREET=['いらっしゃいませ！','ようこそ！','いらっしゃい♪'];
+  const useRegister=async(el,front)=>{
+    const joined=await _rqEnterLine(st,el,front,_RQ.WAIT); if(!joined) return false;
+    const t0=Date.now(); let buyT0=null, buyDur=0, bought=false, locked=false, greeted=false;
+    try{
+      while(alive()){
+        const me=_rqSpot(st,el); if(!me) break;
+        const cur=xOf(el);
+        if(buyT0==null && Math.abs(me.x-cur)>=4){ await _mWalkTo(el,me.x,sc,70); if(!alive()) break; _mFace(el,'right'); continue; }
+        _mFace(el,'right');
+        if(buyT0!=null){ if(Date.now()-buyT0>=buyDur){ bought=true; break; } }
+        else if(me.rank===0 && st._sakPhase==='idle' && !st._sakWant){
+          takeLock('checkout'); locked=true;
+          bubble.style.left=((PX.midoriX-16)*sc)+'px'; bubble.style.bottom='98px'; bubble.textContent=pick(GREET); bubble.style.opacity='1'; greeted=true;
+          _mFace(sak,'left'); buyT0=Date.now(); buyDur=rnd(C.SERVE[0],C.SERVE[1]); }
+        else if(Date.now()-t0>C.Q_PATIENCE) break;                 // 待ちきれず退店(順番は抜かさない)
+        await _mDelay(150);
+      }
+    } finally {
+      if(greeted) bubble.style.opacity='0';
+      if(locked) st._sakPhase='idle';
+      _rqLeave(st,el);
+    }
+    if(bought) stat.bought++; else if(alive()) stat.gaveUp++;
+    return bought; };
+
+  // ── 買い物客(棚を見て、5/6はレジで購入して退店) ──
+  const visit=async el=>{
+    stat.entries++; applyLook(el);
+    const reg=Math.random()<C.REG_RATE;
+    _mSetPos(el,doorX,PY.entryOutside,sc); el.style.opacity='0'; _mFace(el,'right');
+    await _mEnterDoor(el,PY.floor,'9'); if(!alive()) return;
+    let prev=null;
+    for(let n=0;n<(reg?1:2);n++){
+      const to=pickSpot(el,prev); await _mWalkTo(el,to,sc,80); if(!alive()) return;
+      prev=xOf(el); await _mDelay(rnd(2200,3400)); if(!alive()) return; }
+    if(reg){ await useRegister(el,C.Q_FRONT); if(!alive()) return; }
+    await _mWalkTo(el,doorX,sc,90); if(!alive()) return;
+    await _mLeaveDoor(el,PY.entryOutside); };
+  const slot=async k=>{
+    const el=_mMkEl(container,'div','mini-char mini-extra');
+    el.innerHTML='<div class="mini-ch-sprite"></div>'; el.style.zIndex='9'; el.style.opacity='0'; _mSetPos(el,doorX,PY.entryOutside,sc);
+    try{
+      await _mDelay(rnd(C.FIRST[0],C.FIRST[1])+k*C.FIRST_STEP);
+      while(alive()){
+        await visit(el); if(!alive()) break;
+        el.style.opacity='0'; _mSetPos(el,doorX,PY.entryOutside,sc);
+        const g=C.GAP[level]; await _mDelay(rnd(g[0],g[1]));
+      }
+    } finally { _rqLeave(st,el); el.remove(); } };
+
+  // ── 食事客(店内の席だけ・同時に1人): 入店 → レジで注文 → 着席 → 坂本が配膳 → 食事 → 退席 → 坂本が片付け ──
+  const eater=async()=>{
+    const el=st.custB;
+    try{
+      await _mDelay(rnd(C.EAT_GAP[0],C.EAT_GAP[1])*C.EAT_FIRST);
+      while(alive()){
+        el.style.transition='none'; _mSetPos(el,doorX,PY.entryOutside,sc); el.style.opacity='0'; el.style.zIndex='11'; _mFace(el,'right'); _mSit(el,false);
+        const seat=await _seatReserveWait(st,el,'indoor',0); if(!seat||!alive()) return;   // 席は注文の前に確保(店内の席のみ。_terr が無いのでテラス席は存在しない)
+        stat.entries++; stat.eatVisits++;
+        await _mEnterDoor(el,PY.floor,'11'); if(!alive()) return;
+        const ok=await useRegister(el,C.Q_FRONT-4); if(!alive()) return;
+        if(!ok){ _seatFree(seat,el); await _mWalkTo(el,doorX,sc,88); if(!alive()) return; await _mLeaveDoor(el,PY.entryOutside); }
+        else {
+          el.style.zIndex='14';
+          await _mWalkTo(el,seat.x-8,sc,88); if(!alive()) return;
+          await _mWalkTo(el,seat.x,sc,40); if(!alive()) return;
+          if(seat.chair) seat.chair.style.zIndex='14';
+          el.classList.remove('mini-walking'); el.style.zIndex='8'; _mFace(el,'left');
+          _mSit(el,true); _mSetBottom(el,PY.eatinSit,250); _seatSet(seat,el,'seated');
+          await _mDelay(350); if(!alive()) return;
+          const food=_pickFoodClasses(store&&store.menu); if(food) _setFoodClass(seat.food,food[0]);
+          await sakJob('serve',seat); if(!alive()) return;
+          await _mDelay(rnd(C.EAT_MEAL[0],C.EAT_MEAL[1])); if(!alive()) return;
+          if(food) _setFoodClass(seat.food,food[1]);
+          _mSit(el,false); _mSetBottom(el,PY.floor,300); _seatSet(seat,el,'dirty');
+          await _mDelay(250); if(!alive()) return;
+          if(seat.chair) seat.chair.style.zIndex='';
+          el.style.zIndex='14'; await _mDelay(150);
+          await _mWalkTo(el,seat.x-8,sc,50); if(!alive()) return;
+          await _mWalkTo(el,doorX,sc,90); if(!alive()) return;
+          await _mLeaveDoor(el,PY.entryOutside); if(!alive()) return;
+          await sakJob('clear',seat); if(!alive()) return;     // 片付け(客の退店後)。済んだら席は空席に戻る
+          _seatFree(seat,el);
+        }
+        if(!alive()) return;
+        await _mDelay(rnd(C.EAT_GAP[0],C.EAT_GAP[1]));
+      }
+    } finally { _rqLeave(st,el); } };
+
+  for(let k=0;k<C.SLOTS[level];k++) slot(k).catch(()=>{});
+  if(_hasEatInMenu(store)) eater().catch(()=>{});
+}
+
 // Entry point — returns HTML string; schedules animation after DOM insertion.
 function _renderStoreMiniature(s){
   if(!s) return '';
   _ensureMiniCss();
-  const uid='mini_'+(s.id||0)+'_'+G.day;
+  const uid='mini_'+(s.id||0)+'_'+G.day+'_'+(++_miniUidSeq);   // 切替・再描画のたびに一意(同じidの旧容器へ二重に開始しない)
+  const _evening=_miniPeriodOf(s)==='evening';
   setTimeout(()=>{
     const c=document.getElementById(uid);
     if(c){
       const _oldT=c.parentNode&&c.parentNode.querySelector('.mini-terrace-wrap');
       if(_oldT) _oldT.remove();
-      _startMiniAnimation(c,s);
+      if(_evening) _startMiniEvening(c,s); else _startMiniAnimation(c,s);
     }
   },60);
   return `<div id="${uid}" class="mini-container" style="height:180px;background:#f2e8d6"></div>`;
@@ -8392,6 +8935,8 @@ const CHARACTER_PORTRAITS = {
   tanaka:     'assets/characters/tanaka_icon.webp',
   yamamoto:   'assets/characters/yamamoto_icon.webp',
   ochawanman: 'assets/characters/ochawanman_icon.webp',
+  tamura:     'assets/characters/tamura_icon.webp',
+  sakamoto:   'assets/characters/sakamoto_icon.webp',
 };
 const CHARACTER_ROLES = {
   midori:     'スタッフ',
@@ -10223,18 +10768,19 @@ const DOMAIN_CASES = [
       {label:'「商店街を守ってきてくれて、ありがとうございました」と伝える',cost:0,effects:{score:25,rep:12,charComplete:'nishimura',charNote:'閉店前日に来店。「商店街は人との縁だ」という言葉を残した。ご縁完結。',communityBond:10,storeBrand:8,resilience:8,naritaTrust:5,profile:{community:6,people:5}},label2:'🌸 西村さんとのご縁完結',storyTag:'西村さんが「商店街は人との縁だ」と言って去った。最後に残ったのは、その言葉だけだった。'},
     ]},
 
-  // ── 坂本見送り後のペナルティ ──
+  // ── 坂本の採用見送り後の「夕方の需要」のお知らせ(旧: 見送りペナルティ。評判・満足度の減少は廃止。id は旧セーブの案件と対応させるため変えない) ──
+  // 坂本未採用・採用モーダルの見送りから30日後・その時点で集客力28人以上・1回限り。どの選択肢にもペナルティなし。
   { id:'arubaito_reject_penalty', conditionOnly:true, repeatable:false, domain:'store', sender:'常連客', icon:'💬',
     apCost:0, expireDays:14, category:'ops',
     title:'「夕方、閉まってたんですね」',
-    body:'顔なじみの常連さんから一言。\n\n「先週の木曜、夕方7時ごろ来たんですよ。\nでも誰もいなくて。\n\nまあ、仕方ないんですけど……\n他の店に入っちゃいました」\n\nオーナーが夕方に席を外していた日の話だ。',
+    body:'顔なじみの常連さんから一言。\n\n「先週の木曜、夕方7時ごろ来てみたんですよ。\nでも閉まっていて。\n\n仕事帰りに寄れたら、と思っただけで……\n無理にとは言いませんけど。\n夕方に来たいという人は、他にもいると思いますよ」\n\n夕方の営業を求める声が、少しずつ増えているようだ。',
     choices:[
-      { label:'「申し訳ありません。改善します」', cost:0, ap:2,
-        effects:{ score:2, storeSat:-5, rep:-3 },
-        label2:'評判-3・満足度-5', storyTag:'夕方の不在で常連客を逃した。対応の限界が見えてきた。' },
-      { label:'「そうでしたか……次は必ずいます」', cost:0, ap:1,
-        effects:{ score:0, storeSat:-8, rep:-5 },
-        label2:'評判-5・満足度-8', storyTag:'謝るしかなかった。夕方体制の見直しが急務だ。' },
+      { label:'「教えてくれて、ありがとうございます」', cost:0,
+        effects:{ score:2 },
+        label2:'夕方の需要を知る', storyTag:'常連さんから、夕方に来たい人がいると聞いた。夕方の営業は、数字を見ながら考えよう。' },
+      { label:'「夕方は、もう少し先に考えます」', cost:0,
+        effects:{ score:0 },
+        label2:'また機会があれば', storyTag:'夕方の声を聞いたうえで、今は昼の営業に集中することにした。' },
     ]},
 
   // ── 昼の人手不足（みどり採用後・顧客増加時）──
@@ -10243,12 +10789,13 @@ const DOMAIN_CASES = [
     title:'「昼の時間帯、ちょっと厳しくなってきました」',
     body:'みどりが少し困った顔で話しかけてきた。\n\n「最近、11時から13時ごろが特にお客様が多くて。\n私一人では追いつかなくて——\n\nレジとお茶出しを同時にやると、\nどうしても待たせてしまうんです。\n\n昼の時間帯だけでも、もう一人いると\nずいぶん違うと思うんですが……」\n\n昼のピーク時間帯の人手不足が、限界に近づいている。',
     choices:[
-      { label:'昼スタッフを募集する（10〜15時）', cost:0, ap:5,
+      { label:'昼スタッフを募集する（11〜17時）', cost:0, ap:5,
         effects:{ score:5, hireLunchStaff:true },
         label2:'昼の体制を強化', storyTag:'昼勤務のスタッフを募集することにした。みどりの負担が減り、昼のピークを乗り越えられるようになりそうだ。' },
+      // 見送ること自体は失敗として扱わない(スコア・スタッフ満足度・店舗満足度の減少はなし)。疲労+12は「人手が足りないまま営業を続ける」オーナー自身の負担として残す。
       { label:'しばらくみどりと二人で頑張る', cost:0, onResolve:'_lunchStaffDecline',
-        effects:{ score:-2, fatigue:12, staffSat:-5, storeSat:-4 },
-        label2:'みどり負担増・疲労+12', storyTag:'採用は見送った。みどりには申し訳ないが、しばらく二人で乗り切るしかない。' },
+        effects:{ fatigue:12 },
+        label2:'人手が足りないまま営業・疲労+12', storyTag:'採用は見送った。昼のピークは今の人数で乗り切ることにした。その分、自分が店に立つ時間が増えそうだ。' },
     ]},
 
   // ── 夕方人手不足（昼スタッフ採用後・店舗成長後）──
@@ -10427,14 +10974,15 @@ const DOMAIN_CASES = [
   { id:'staff_shortage', conditionOnly:true, repeatable:true, domain:'staff', sender:'成田', icon:'📋',
     apCost:0, expireDays:28, category:'ops',
     title:'「次は夕方の体制ですね」',
-    body:'成田さんが立ち寄って言った。\n\n「昼の人手は整いましたね。\nみどりさんと新しい方でうまく回っているようです。\n\nただ——\n15時以降はまだお一人ですよね？\n\nこのままお客さんが増えてくると、\n夕方以降に限界が来ると思います。\n\n夕方だけのアルバイトを一人、\n入れてみてはどうでしょう。\n17時から21時で\n月給は6万円ほど。\n\n昼夜それぞれに人が揃う体制になります」',
+    body:'成田さんが立ち寄って言った。\n\n「昼の人手は整いましたね。\nみどりさんと新しい方でうまく回っているようです。\n\nただ——\n夕方の17時以降は、まだお店を開けていませんよね？\n\nお客さんが増えてくると、\n夕方に来たいという声も出てくると思います。\n\n夕方だけのアルバイトを一人、\n入れてみてはどうでしょう。\n17時から21時で\n月給は10万円ほど。\n\n来客の見込みによっては、\n人件費のほうが重くなることもあります。\n急ぐ必要はありません。数字を見て決めてください」',
     choices:[
-      { label:'夕方アルバイトを募集する（17〜21時・月給¥60,000）', cost:0, ap:5,
+      { label:'夕方アルバイトを募集する（17〜21時・月給¥100,000）', cost:0, ap:5,
         effects:{ score:5, hireArubaito:true },
-        label2:'夕方体制へ', storyTag:'夕方アルバイトを採用することにした。昼はみどりと昼スタッフ、夕方は坂本でカバーする体制へ。' },
-      { label:'しばらく一人で回す', cost:0, onResolve:'_arubaitoDecline',
-        effects:{ score:-2, fatigue:10, storeSat:-5 },
-        label2:'疲労+10・満足度-5', storyTag:'採用は見送った。夕方は引き続きオーナーが一人で対応する。' },
+        label2:'夕方営業の準備へ', storyTag:'夕方アルバイトを募集することにした。昼はみどりと昼スタッフ、夕方は坂本が入る体制を考える。' },
+      // 見送りによる不利益はなし(スコア・疲労・満足度の減少を廃止)。夕方は今のまま閉めておく経営判断として扱う。
+      { label:'今は夕方を閉めたままにする', cost:0, onResolve:'_arubaitoDecline',
+        effects:{ score:0 },
+        label2:'また機会があれば', storyTag:'夕方の営業は、今は見送った。数字を見ながら、また考えよう。' },
     ]},
 ];
 
@@ -11187,8 +11735,8 @@ const _REHIRE_TEXT={
     decline:{ label:'今回は見送る', cost:0, onResolve:'_lunchStaffDecline', effects:{ score:0 }, label2:'また機会があれば', storyTag:'今回は見送った。昼の体制は、また機会があれば考えよう。' },
     body:'みどりが、少し言いにくそうに声をかけてきた。\n\n「前にお話しした、昼の募集のことなんですが……\n最近も11時から13時ごろは、\nレジとお茶出しで手一杯で。\n\n無理にとは言いません。\nでも、もう一度だけ考えてもらえませんか」\n\n昼のピーク時間帯の人手不足は、まだ続いている。' },
   staff_shortage:{ title:'「夕方の体制、もう一度考えてみませんか」',
-    decline:{ label:'今回は見送る', cost:0, onResolve:'_arubaitoDecline', effects:{ score:0 }, label2:'また機会があれば', storyTag:'今回は見送った。夕方の体制は、また機会があれば考えよう。' },
-    body:'成田さんがまた立ち寄って言った。\n\n「以前お話しした夕方の件ですが、\n15時以降も、お客さんは増えているようですね。\n\n人を入れない経営も、一つの選択です。\nただ、迎える余裕ができたなら、\nもう一度考えてみてはいかがでしょう」\n\n夕方以降の対応は、いまもオーナー一人に任されている。' },
+    decline:{ label:'今回は見送る', cost:0, onResolve:'_arubaitoDecline', effects:{ score:0 }, label2:'また機会があれば', storyTag:'今回は見送った。夕方の営業は、また機会があれば考えよう。' },
+    body:'成田さんがまた立ち寄って言った。\n\n「以前お話しした夕方の件ですが、\nお客さんも増えてきているようですね。\n\n夕方を閉めたままにする経営も、一つの選択です。\nただ、迎える余裕ができたなら、\nもう一度考えてみてはいかがでしょう」\n\n夕方の営業は、いまも閉めたままになっている。' },
 };
 // 2回目以降の提案は、文面を変え、見送る選択肢のペナルティ(満足度・疲労・スコア)をなくす。初回の案件は既存のまま。
 function _addRehireCase(base){
@@ -11198,6 +11746,41 @@ function _addRehireCase(base){
   const v=Object.assign({},base,t,{ expirePenalty:{}, choices:[base.choices[0], t.decline] }); delete v.decline;
   addCase(v);
 }
+// 旧セーブの補正(読み込み時にメモリ上だけで行う。保存形式は変えない)。対象は田村あかりの人物紹介文と、未解決の採用案件(案件一覧・案件のバックログ)の旧文面・旧ペナルティのみ。
+// 契約給与・昇格・育成・関係性・解決済みの案件・過去のストーリー/ニュースの履歴は変更しない。
+function _normalizeHireTermsSave(){
+  (G.staff || []).forEach(st => {
+    if(st && (st.type === 'lunchStaff' || st.name === '田村 あかり') && typeof st.bio === 'string'){
+      st.bio = st.bio.replace('10〜15時勤務', '11〜17時勤務').replace('幼稚園', '保育園');
+    }
+  });
+  const _clone = o => JSON.parse(JSON.stringify(o));
+  const _list = [].concat(G.cases || [], ((G._sched || {}).backlog || []).map(m => m && m.c).filter(Boolean));
+  _list.forEach(c => {
+    if(!c || c.resolved || !Array.isArray(c.choices)) return;
+    const base = (typeof DOMAIN_CASES !== 'undefined') ? DOMAIN_CASES.find(b => b.id === c.id) : null;
+    if(!base) return;
+    if(c.id === 'lunch_staff_shortage'){
+      // 昼スタッフ募集: 勤務時間の表記と、初回見送りのペナルティ(スコア・スタッフ満足度・店舗満足度)を新仕様に
+      if(c.choices[0] && typeof c.choices[0].label === 'string') c.choices[0].label = c.choices[0].label.replace('（10〜15時）', '（11〜17時）');
+      const d = c.choices[1];
+      if(d && d.onResolve === '_lunchStaffDecline' && d.effects && d.effects.fatigue) c.choices[1] = _clone(base.choices[1]);
+    } else if(c.id === 'staff_shortage'){
+      // 坂本の採用案件: 月給・文面・見送りペナルティを新仕様に(初回の本文・再提案の本文のどちらにも対応)
+      if(typeof c.body === 'string'){
+        if(c.body.indexOf('15時以降はまだお一人') >= 0) c.body = base.body;
+        else if(c.body.indexOf('15時以降も、お客さんは増えている') >= 0) c.body = _REHIRE_TEXT.staff_shortage.body;
+      }
+      if(c.choices[0] && typeof c.choices[0].label === 'string') c.choices[0].label = c.choices[0].label.replace('¥60,000', _yen(HIRE_TERMS.sakamoto.salary));
+      const d = c.choices[1];
+      if(d && d.onResolve === '_arubaitoDecline' && d.effects && (d.effects.score < 0 || d.effects.fatigue || d.effects.storeSat)) c.choices[1] = _clone(base.choices[1]);
+    } else if(c.id === 'arubaito_reject_penalty'){
+      // 旧: 見送りペナルティ(評判・満足度の減少) → 新: 夕方の需要のお知らせ(ペナルティなし)
+      c.body = base.body; c.choices = _clone(base.choices);
+    }
+  });
+}
+
 function generateConditionCases(){
   if(!G.started) return;
   // ── v1.3i: 通常condition案件の日次分散制御 ──
@@ -11472,6 +12055,7 @@ function generateConditionCases(){
       }
       // ── Phase 2：夕方人手不足（昼スタッフ採用後・顧客28人超・店舗Lv2以上）──
       if(_hasLunchStaff && _totalGuestsP2 >= 28 && (G.stores[0].level||1) >= 2
+          && _hasDayStaff(G.stores[0].name)   // 採用先(1号店)に昼勤務者が在籍していること(坂本・オーナーは数えない。当日の出勤ではなく所属)
           && !_hasArubaito && _rehireDue('staff_shortage','_arubaitoRetryDay',totalDays)){
         _addRehireCase(DOMAIN_CASES.find(c => c.id === 'staff_shortage'));
       }
@@ -11580,10 +12164,10 @@ function generateConditionCases(){
         }
       }
 
-      // ── 坂本見送りペナルティ（見送りから30日後）──
+      // ── 夕方の需要のお知らせ(旧: 坂本見送りペナルティ。見送りから30日後・集客力28人以上・1回限り・ペナルティなし)──
       if(G._arubaitoRejected && G._arubaitoRejectedDay !== undefined && !_hasArubaito){
-        const _daysSinceReject = _totalDays - G._arubaitoRejectedDay;
-        if(_daysSinceReject >= 30 && !G.cases.some(c => c.id === 'arubaito_reject_penalty')){
+        const _daysSinceReject = totalDays - G._arubaitoRejectedDay;   // 旧: 未定義の _totalDays を参照して ReferenceError になっていた(このイベントは一度も発生せず、以降の案件生成も中断されていた)
+        if(_daysSinceReject >= 30 && _totalGuestsP2 >= 28 && !G.cases.some(c => c.id === 'arubaito_reject_penalty')){
           const base = DOMAIN_CASES.find(c => c.id === 'arubaito_reject_penalty');
           if(base) addCase(base);
         }
@@ -13008,7 +13592,7 @@ function resolveCashCrisis(choice){
       '2度目の資金投入。老後の積立が目減りしていく。',
       '最後の切り札を使った。もう手元に残る資金はない。'
     ];
-    addNews(`💴 オーナー資金投入 +¥${fmt(amt)}（残${2-uses}回）`);
+    addNews(`💴 オーナー資金投入 +${fmt(amt)}（残${2-uses}回）`);
     addStory(stories[uses],'normal');
     notify(`資金投入 +${fmt(amt)}`,'warn');
   } else {
@@ -13037,7 +13621,7 @@ function analyzeCashCrisisReasons(){
     reasons.push('人件費が月収の45%超え（スタッフ増員ペースが速すぎた）');
   if(G.stores.length >= 2){
     const s2 = G.stores[1];
-    const hasS2Staff = G.staff.some(s => s.store === s2.name);
+    const hasS2Staff = _hasDayStaff(s2.name);
     if(!hasS2Staff || (s2._understaffedDays||0) > 7)
       reasons.push('2号店の立ち上げが赤字（スタッフ不足・客数不足）');
     else
@@ -13076,6 +13660,9 @@ function showBankruptcyCrisisModal(){
 
   const _reasons = analyzeCashCrisisReasons();
   const _reasonsHtml = _reasons.map(r=>`<li style="margin-bottom:4px">■ ${r}</li>`).join('');
+  // 解雇対象は resolveBankruptcy('fire') の G.staff.pop()(最後に採用した人)。表示する人件費の減少額はその人の実際の月給に合わせる(表示のみ・処理は不変)
+  const _fireTarget = (G.staff||[])[G.staff.length-1];
+  const _fireEffHtml = _fireTarget ? `${_fireTarget.name}（月給${_yen(_fireTarget.salary||0)}）が対象・毎月の人件費が約${Math.round((_fireTarget.salary||0)/10000)}万円減少` : '解雇できるスタッフがいません';
   const body = document.getElementById('event-modal-body');
   body.innerHTML = `
     <div style="padding:4px">
@@ -13101,7 +13688,7 @@ function showBankruptcyCrisisModal(){
       <div style="display:flex;flex-direction:column;gap:8px">
         <button class="choice-btn" onclick="resolveBankruptcy('fire')">
           <div class="choice-lbl">👤 スタッフを1名解雇して固定費を下げる</div>
-          <div class="choice-eff">毎月の人件費が約13万円減少 / スタッフ満足-30 / 地域評価-15</div>
+          <div class="choice-eff">${_fireEffHtml} / スタッフ満足-30 / 地域評価-15</div>
         </button>
         <button class="choice-btn" onclick="resolveBankruptcy('rent_up')">
           <div class="choice-lbl">🏠 家賃を値上げして収入を増やす（全室+¥5,000）</div>
@@ -13391,7 +13978,9 @@ function _advanceDayCore(){
     if(G.tut.daysAdvanced>=1) tutCompleteStep('advance');
     if(G.tut.daysAdvanced>=3) tutCheckMission('advance');
   }
-  const {rev,exp,profit,ingredientCost:_dailyIngCost2}=calcDailyRevenue();
+  const _dayCalc2 = calcDailyRevenue();
+  const {rev,exp,profit,ingredientCost:_dailyIngCost2}=_dayCalc2;
+  _lastDayStoreRev = _dayCalc2.storeRev;   // 日次の売上表示(showDayFlash)用。保存しない一時値
   G._totalMaikonSold = (G._totalMaikonSold||0) + G.stores.reduce((sum,s)=>sum+(s.customers||0),0);
   G._peakStaff = Math.max(G._peakStaff||0, G.staff.length);
   G.money -= exp;
@@ -13418,7 +14007,7 @@ function _advanceDayCore(){
   // オーナー兼任AP消費・人手不足デケイ
   G.stores.forEach((store, si) => {
     if(!store.isOpen) return;
-    const hasStaff = G.staff.some(s => s.store === store.name);
+    const hasStaff = _hasDayStaff(store.name);   // 昼の勤務者(坂本は夕方勤務のため、オーナーの昼のAP負担・人手不足の判定には含めない)
     const ownerManaged = store.policy === 'owner';
     if(ownerManaged && !hasStaff){
       // オーナーが直接対応中: AP-4/日
@@ -13543,9 +14132,7 @@ function closeFollowUp(){
     if(_fx.customerLoyalty)
       G.customerLoyalty = Math.min(100, (G.customerLoyalty||0) + _fx.customerLoyalty);
     if(_fx.custRegular && G.stores[0]){
-      const _cap3 = getStaffCapacity(G.stores[0], {_unavail:[]});
-      const _cur3 = (G.stores[0].newCustomers||0) + (G.stores[0].regulars||0);
-      const _reg3 = Math.min(_fx.custRegular, Math.max(0, _cap3 - _cur3));
+      const _reg3 = _fx.custRegular;   // 接客能力で止めない(同上)
       if(_reg3 > 0){
         G.stores[0].regulars = (G.stores[0].regulars||0) + _reg3;
         G.stores[0].customers = (G.stores[0].newCustomers||G.stores[0].customers||0) + G.stores[0].regulars;
@@ -13607,6 +14194,7 @@ function showEventModal(ev){
       const _skOthers = G.staff.filter(s =>
         s.name !== '佐々木みどり' &&
         s.store === _skMid.store &&
+        !_isEveningStaff(s) &&   // 夕方勤務の坂本は昼の代役にならない
         !_unavailToday.includes(s.name)
       );
       if(_skOthers.length > 0){
@@ -13636,7 +14224,7 @@ function showEventModal(ev){
           console.warn('[midori_sick] 複数owner store検出:', _ownerStores.map(s => s.name));
         const _ownerStore = _ownerStores[0] || null;
         // オーナー店舗の当日勤務可能スタッフ（みどり自身は別店舗のため対象外）
-        const _ownerOthers = _ownerStore ? getAvailableStaffForStore(_ownerStore) : [];
+        const _ownerOthers = _ownerStore ? getAvailableStaffForStore(_ownerStore, { period:'day' }) : [];   // 昼の応援要員のみ(夕方勤務の坂本は含めない)
 
         const _sickBodyBase = '朝7時、みどりから連絡が来た。\n\n「娘が昨夜から熱を出してしまって、\nお休みをいただきます。\n\n……今日はこちらに他のスタッフがいないので\nお店のことが心配で、ご相談したくて連絡しました。\n\n本当に申し訳ありません」\n\n——みどりは休む。';
         let _sickBody, _sickChoices;
@@ -13813,15 +14401,15 @@ function getMidoriSuccessRate(){
 }
 
 // 店舗ごとの接客能力(1日に迎えられる来客数の目安)。その店舗で勤務できるスタッフの人数で決まる:
-//   0人=20・1人=33・2人=48・3人=62、4人目からは1人増えるごとに+14。みどり・田村・坂本・求人採用の一般スタッフを区別せず、人数として同等に扱う。
+//   0人=20・1人=33・2人=48・3人=62、4人目からは1人増えるごとに+14。昼の勤務者(みどり・田村・求人採用の一般スタッフ)を区別せず、人数として同等に扱う。夕方勤務の坂本は昼の人数に含めない(夕方は getStoreEveningOutlook の上限14人)。
 // 担当店舗(staff.store)と当日の欠勤(staffUnavailableToday)を反映する(getAvailableStaffForStore と同じ)。opts={_unavail:[]} を渡すと欠勤を除いた通常配置で数える(客数の長期的な増加の上限判定用)。
 // オーナーの在店・営業方針・店長の有無は含めない(それらは getStoreOperatingStatus の縮小補正で扱う)。
 // 来客見込み(getStoreCustomerOutlook)で売上計算・予測・繁盛判定に使う。イベント由来の客数増加の上限判定にも使っている(その判定は別途確認中)。
-// みどり・田村・坂本の組み合わせでは従来の値(20/33/48/62)と同じ。
+// みどり・田村の組み合わせでは従来の値(20/33/48)と同じ。
 const _STAFF_CAP={ BASE:[20,33,48,62], EXTRA:14 };
 function getStaffCapacity(store, opts={}){
   const st=store||G.stores[0];
-  const n=st ? getAvailableStaffForStore(st, opts).length : 0;
+  const n=st ? getAvailableStaffForStore(st, Object.assign({}, opts, { period:'day' })).length : 0;   // 昼の接客能力: 昼の勤務者だけ数える(夕方勤務の坂本は含めない。夕方は getStoreEveningOutlook の上限14人)
   const last=_STAFF_CAP.BASE.length-1;
   return n<=last ? _STAFF_CAP.BASE[n] : _STAFF_CAP.BASE[last]+_STAFF_CAP.EXTRA*(n-last);
 }
@@ -14193,9 +14781,8 @@ function chooseEvent(idx, useFatigue){
     }
   }
   if(fx.custRegular){
-    const _cap2 = getStaffCapacity(G.stores[0], {_unavail:[]});
-    const _curTotal2 = (G.stores[0].newCustomers || 0) + (G.stores[0].regulars || 0);
-    const _actualReg = Math.min(fx.custRegular, Math.max(0, _cap2 - _curTotal2));
+    // 常連の増加は接客能力で止めない(潜在的な集客力として積み上がる。実際の来客見込み・売上は getStoreCustomerOutlook が接客能力で頭打ちにする)
+    const _actualReg = fx.custRegular;
     if(_actualReg > 0){
       G.stores[0].regulars = (G.stores[0].regulars || 0) + _actualReg;
       G.stores[0].customers = (G.stores[0].newCustomers||G.stores[0].customers||0) + G.stores[0].regulars;
@@ -14909,7 +15496,7 @@ function setStorePolicy(si, policy){
 function serveStore(si){
   const s = G.stores[si];
   if(s.servedToday){ notify('本日はすでに接客済みです'); return; }
-  const hasStaff = G.staff.some(st => st.store === s.name);
+  const hasStaff = _hasDayStaff(s.name);
   if(hasStaff){ notify('スタッフが対応中です'); return; }
   if(!useAP(20, '接客', ()=>serveStore(si))) return;
   s.servedToday = true;
@@ -14944,16 +15531,16 @@ function showMidoriInterviewModal(){
       <div style="background:var(--bg2);border-radius:8px;padding:10px 14px;margin-bottom:12px">
         <div style="font-size:10px;font-weight:700;color:var(--muted);letter-spacing:.05em;margin-bottom:8px">勤務条件</div>
         <div style="display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:12px">
-          <span style="color:var(--muted)">時間</span><span>9:00〜15:00</span>
+          <span style="color:var(--muted)">時間</span><span>${HIRE_TERMS.midori.hours}（${HIRE_TERMS.midori.days}）</span>
           <span style="color:var(--muted)">接客経験</span><span>5年</span>
-          <span style="color:var(--muted)">人件費</span><span style="font-weight:700">月 ¥95,000</span>
+          <span style="color:var(--muted)">人件費</span><span style="font-weight:700">月 ${_yen(HIRE_TERMS.midori.salary)}</span>
         </div>
         <div style="margin-top:8px;font-size:10px;color:var(--muted)">※ 15時以降・定休日はオーナー対応が必要です</div>
       </div>
       <div style="display:flex;flex-direction:column;gap:8px">
         <button class="choice-btn" onclick="hireMidoriFromInterview()">
           <div class="choice-lbl">佐々木さんにお願いする</div>
-          <div class="choice-eff">午前〜昼の接客を任せる　人件費：月 ¥95,000</div>
+          <div class="choice-eff">午前〜昼の接客を任せる　人件費：月 ${_yen(HIRE_TERMS.midori.salary)}</div>
         </button>
         <button class="choice-btn" onclick="document.getElementById('event-modal').style.display='none';_setRehireDay('_midoriRetryDay');addStory('みどりとの面談を終えた。今回は採用を見送ることにした。','normal');renderTab()">
           <div class="choice-lbl">今回は見送る</div>
@@ -14968,31 +15555,81 @@ function hireMidoriFromInterview(){
   hireMidori();
 }
 
+// 坂本の採用画面に出す、夕方営業の収支見込み(概算)。getEveningHireEstimate の結果をそのまま表示する(画面側で計算式は持たない)
+function _eveningHireEstimateHtml(){
+  const e = getEveningHireEstimate(G.stores[0], HIRE_TERMS.sakamoto.salary);
+  if(!e) return '';
+  const sign = n => (n >= 0 ? '+' : '−') + _yen(Math.abs(n));
+  const profitColor = e.monthProfit >= 0 ? 'var(--gr3)' : 'var(--orange)';
+  const note = e.expected === 0
+    ? '今の集客力では、夕方の来客見込みは0人です。夕方の売上はほとんど見込めません。集客力が育ってから考えることもできます。'
+    : (e.monthProfit < 0
+        ? '今の見込みでは、夕方の売上が人件費に届きません。採用はできますが、集客力が育ってから考える方法もあります。'
+        : '今の見込みでは、夕方の売上が人件費を上回ります。ただし来客は集客力と季節で変わります。');
+  return `<div style="background:var(--warm);border-radius:8px;padding:8px 12px;margin-bottom:12px;font-size:12px;line-height:1.8">
+      <div style="font-size:10px;font-weight:700;color:var(--muted);letter-spacing:.05em;margin-bottom:4px">夕方営業の収支見込み（概算）</div>
+      <div style="display:grid;grid-template-columns:1fr auto;gap:2px 10px">
+        <span>今の集客力</span><span style="text-align:right">${e.potential}人</span>
+        <span>夕方の来客見込み</span><span style="text-align:right">${e.expected}人/日（上限${_EVENING.CAPACITY}人）</span>
+        <span>月間の追加売上</span><span style="text-align:right">${sign(e.monthRevenue)}</span>
+        <span>月間の追加食材費</span><span style="text-align:right">${sign(-e.monthFood)}</span>
+        <span>月間の人件費（月給）</span><span style="text-align:right">${sign(-e.monthSalary)}</span>
+        <span style="font-weight:700;border-top:1px solid var(--border);padding-top:3px">月間の利益の増減見込み</span><span style="text-align:right;font-weight:700;border-top:1px solid var(--border);padding-top:3px;color:${profitColor}">${sign(e.monthProfit)}</span>
+      </div>
+      <div style="font-size:11px;color:var(--muted);margin-top:6px;line-height:1.7">${note}</div>
+      <div style="font-size:10px;color:var(--muted);margin-top:4px;line-height:1.6">
+        ※ ${e.month}月の季節係数（×${e.seasonMult.toFixed(2)}）で計算した概算です。広告などによる一時的な集客増は含みません。<br>
+        ※ 売上は月末に入金され、給与と食材費は毎日の支出になります。
+      </div>
+    </div>`;
+}
+
+// 坂本の採用画面と採用制限ダイアログ共通の見出し(みどり・あかりの採用画面と同じ、ポートレートの横並び)
+function _sakamotoHeaderHtml(){
+  return `<div style="display:flex;align-items:center;gap:12px;margin-bottom:14px">
+        <img class="character-portrait" src="${CHARACTER_PORTRAITS.sakamoto}" alt="坂本大樹"
+             style="width:72px;height:72px;flex:0 0 72px;border-radius:50%;object-fit:cover"
+             onerror="this.outerHTML='<div style=\\'width:72px;height:72px;border-radius:50%;background:var(--bg2);display:flex;align-items:center;justify-content:center;font-size:2em;flex:0 0 72px\\'>🧑‍🎓</div>'">
+        <div>
+          <div style="font-size:15px;font-weight:700;font-family:'Noto Serif JP',serif">坂本 大樹（19歳）</div>
+          <div style="font-size:11px;color:var(--muted);margin-top:2px">スタッフ候補</div>
+        </div>
+      </div>`;
+}
+
 // ── Phase 2：アルバイト採用モーダル ──
 function showArubaitoModal(){
   const body = document.getElementById('event-modal-body');
+  const _blk = _eveningHireBlock();
+  if(_blk){   // 昼勤務者がいない店舗では採用できない(イベント発生後に昼勤務者が異動した場合・保存済みの未解決案件も同じ入口でここを通る)
+    body.innerHTML = `<div style="padding:4px">${_sakamotoHeaderHtml()}
+      <div style="background:var(--bg2);border-radius:10px;padding:12px;margin-bottom:12px;font-size:13px;line-height:1.9">${_blk}</div>
+      <button class="choice-btn" onclick="document.getElementById('event-modal').style.display='none'"><div class="choice-lbl">閉じる</div><div class="choice-eff" style="color:var(--muted)">体制が整ってから、また相談できます</div></button></div>`;
+    document.getElementById('event-modal').style.display = 'flex';
+    return;
+  }
   body.innerHTML = `
     <div style="padding:4px">
-      <div style="text-align:center;font-size:32px;margin-bottom:8px">🧑‍🎓</div>
-      <div style="font-size:16px;font-weight:700;text-align:center;margin-bottom:6px;font-family:'Noto Serif JP',serif">坂本 大樹（19歳）</div>
+      ${_sakamotoHeaderHtml()}
       <div style="background:var(--warm);border-radius:10px;padding:12px;margin-bottom:12px;font-size:13px;line-height:1.9">
         「近所の大学に通っています。<br>
         授業が終わる夕方から働けます。<br>
         飲食のバイトは初めてですが、<br>
         <strong>教えてもらえれば頑張ります</strong>」
       </div>
-      <div style="background:var(--bg2);border-radius:8px;padding:8px 12px;margin-bottom:14px;font-size:11px;color:var(--muted)">
-        大学1年生 ／ 勤務時間：17:00〜21:00 ／ 希望月給 ¥60,000<br>
-        ※ 夕方17〜21時をカバー。オーナーがその時間帯に縛られなくなります
+      <div style="background:var(--bg2);border-radius:8px;padding:8px 12px;margin-bottom:10px;font-size:11px;color:var(--muted);line-height:1.8">
+        大学1年生 ／ 勤務：${HIRE_TERMS.sakamoto.hours}（${HIRE_TERMS.sakamoto.days}）／ 月給 ${_yen(HIRE_TERMS.sakamoto.salary)}（夕方勤務の手当を含む）<br>
+        ※ 夕方だけの勤務です。採用すると、夕方の営業を始められます（昼の営業・接客能力には数えません）
       </div>
+      ${_eveningHireEstimateHtml()}
       <div style="display:flex;flex-direction:column;gap:8px">
         <button class="choice-btn" onclick="hireArubaito()">
-          <div class="choice-lbl">🧑‍🎓 採用する（17〜21時・月給 ¥60,000）</div>
-          <div class="choice-eff" style="color:var(--gr)">夕方営業が安定・新規客が増えやすくなる・月次固定費 +¥60,000</div>
+          <div class="choice-lbl">🧑‍🎓 採用する（17〜21時・月給 ${_yen(HIRE_TERMS.sakamoto.salary)}）</div>
+          <div class="choice-eff" style="color:var(--muted)">夕方営業を始める・月次の人件費 +${_yen(HIRE_TERMS.sakamoto.salary)}</div>
         </button>
         <button class="choice-btn" onclick="rejectArubaito()">
           <div class="choice-lbl">今回は見送る</div>
-          <div class="choice-eff" style="color:var(--orange)">夕方はオーナーが店に立ち続ける・大家業・経営の案件対応が後回しになりやすい</div>
+          <div class="choice-eff" style="color:var(--muted)">夕方は閉めたまま。昼の営業は今までどおり。また相談できます</div>
         </button>
       </div>
     </div>`;
@@ -15006,12 +15643,14 @@ function rejectArubaito(){
     G._arubaitoRejectedDay = (G.year-1)*360 + (G.month-1)*30 + G.day;
   }
   _setRehireDay('_arubaitoRetryDay');
-  addStory('坂本大樹の採用を見送った。夕方の現場はしばらくオーナー自身が対応することになる。', 'normal');
+  addStory('坂本大樹の採用を見送った。夕方の営業は、しばらく閉めたままにする。', 'normal');
   renderTab();
 }
 
 function hireArubaito(){
   document.getElementById('event-modal').style.display = 'none';
+  const _blk = _eveningHireBlock();
+  if(_blk){ notify(_blk.replace(/<br>/g,''), 'warn'); return; }   // 採用画面を開いたまま昼勤務者が不在になった場合などの保険
   const nextId = (G.staff.length > 0 ? Math.max(...G.staff.map(s => s.id)) : 1) + 1;
   G.staff.push({
     id: nextId, name:'坂本 大樹', emoji:'🧑‍🎓', age:19, level:1, title:'新人', type:'arubaito',
@@ -15019,15 +15658,13 @@ function hireArubaito(){
     bio:'近所の大学1年生。夕方17〜21時勤務。素直で覚えが早い。',
     dream:'「まだわからないけど、いろんなこと経験したい」',
     skills:{ service:35, cooking:25, management:10 },
-    daysWorked:0, salary:60000, growthPts:0, nextLevel:40, burden:5, satisfaction:75,
+    daysWorked:0, salary:HIRE_TERMS.sakamoto.salary, growthPts:0, nextLevel:40, burden:5, satisfaction:75,
   });
-  // 夕方営業安定による集客ボーナス（小）
-  G.stores[0].newCustomers = (G.stores[0].newCustomers || 0) + 1;
-  G.stores[0].customers = (G.stores[0].newCustomers||0) + (G.stores[0].regulars||0);
+  // 採用時の新規客+1は廃止(夕方の来客は、集客力から求める夕方の需要で決まる: getStoreEveningOutlook)
   G._arubaitoRejected = false;
-  addStory('坂本大樹を夕方アルバイトとして採用した。夕方17〜21時。みどりが帰る夕方以降も店が回るようになった。夕方の来客が増えてきた。','highlight');
-  addNews('🧑‍🎓 坂本大樹 採用（17〜21時・月給¥60,000）');
-  notify('坂本大樹を採用！夕方の来客が増えやすくなりました', 'gold');
+  addStory('坂本大樹を夕方アルバイトとして採用した。夕方17〜21時。昼のスタッフが帰る夕方以降も店を開けられるようになった。','highlight');
+  addNews(`🧑‍🎓 坂本大樹 採用（17〜21時・月給${_yen(HIRE_TERMS.sakamoto.salary)}）`);
+  notify('坂本大樹を採用！夕方の営業を始められます', 'gold');
   renderTab();
 }
 
@@ -15037,15 +15674,17 @@ function showLunchStaffModal(){
   body.innerHTML = `
     <div style="padding:4px">
       <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px">
-        <div style="width:72px;height:72px;border-radius:50%;background:var(--bg2);display:flex;align-items:center;justify-content:center;font-size:2em;flex:0 0 72px">👩‍🍳</div>
+        <img class="character-portrait" src="${CHARACTER_PORTRAITS.tamura}" alt="田村あかり"
+             style="width:72px;height:72px;flex:0 0 72px;border-radius:50%;object-fit:cover"
+             onerror="this.outerHTML='<div style=\\'width:72px;height:72px;border-radius:50%;background:var(--bg2);display:flex;align-items:center;justify-content:center;font-size:2em;flex:0 0 72px\\'>👩‍🍳</div>'">
         <div>
           <div style="font-size:15px;font-weight:700;font-family:'Noto Serif JP',serif">田村あかり</div>
           <div style="font-size:11px;color:var(--muted);margin-top:2px">スタッフ候補</div>
         </div>
       </div>
       <div style="background:var(--warm);border-radius:10px;padding:12px 14px;margin-bottom:10px;font-size:13px;line-height:2">
-        「子どもが幼稚園に通いはじめたので、<br>
-        午前中から昼過ぎまでなら働けます。<br><br>
+        「子どもが保育園に通いはじめたので、<br>
+        昼から夕方前までなら働けます。<br><br>
         前はカフェで、2年ほど働いていました」<br><br>
         「みどりさんに教えてもらいながら、<br>
         頑張りたいと思っています」
@@ -15053,16 +15692,16 @@ function showLunchStaffModal(){
       <div style="background:var(--bg2);border-radius:8px;padding:10px 14px;margin-bottom:12px">
         <div style="font-size:10px;font-weight:700;color:var(--muted);letter-spacing:.05em;margin-bottom:8px">勤務条件</div>
         <div style="display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:12px">
-          <span style="color:var(--muted)">時間</span><span>10:00〜15:00</span>
+          <span style="color:var(--muted)">時間</span><span>${HIRE_TERMS.tamura.hours}（${HIRE_TERMS.tamura.days}）</span>
           <span style="color:var(--muted)">接客経験</span><span>カフェ2年</span>
-          <span style="color:var(--muted)">人件費</span><span style="font-weight:700">月 ¥75,000</span>
+          <span style="color:var(--muted)">人件費</span><span style="font-weight:700">月 ${_yen(HIRE_TERMS.tamura.salary)}</span>
         </div>
         <div style="margin-top:8px;font-size:10px;color:var(--muted)">※ 昼のピーク時間帯をカバーできます</div>
       </div>
       <div style="display:flex;flex-direction:column;gap:8px">
         <button class="choice-btn" onclick="hireLunchStaff()">
           <div class="choice-lbl">田村さんにお願いする</div>
-          <div class="choice-eff">昼のピークを任せられる　人件費：月 ¥75,000</div>
+          <div class="choice-eff">昼のピークを任せられる　人件費：月 ${_yen(HIRE_TERMS.tamura.salary)}</div>
         </button>
         <button class="choice-btn" onclick="rejectLunchStaff()">
           <div class="choice-lbl">今回は見送る</div>
@@ -15086,16 +15725,16 @@ function hireLunchStaff(){
   G.staff.push({
     id: nextId, name:'田村 あかり', emoji:'👩‍🍳', age:28, level:1, title:'新人', type:'lunchStaff',
     store:'舞昆茶屋1号店',
-    bio:'28歳・主婦。10〜15時勤務。カフェ経験2年。みどりの指導のもと昼の接客を担う。',
+    bio:'28歳・主婦。11〜17時勤務。カフェ経験2年。みどりの指導のもと昼の接客を担う。',
     dream:'「自分でもいつかカフェをやってみたい」',
     skills:{ service:45, cooking:30, management:8 },
-    daysWorked:0, salary:75000, growthPts:0, nextLevel:40, burden:5, satisfaction:75,
+    daysWorked:0, salary:HIRE_TERMS.tamura.salary, growthPts:0, nextLevel:40, burden:5, satisfaction:75,
   });
   G._lunchStaffHiredDay = (G.year-1)*360 + (G.month-1)*30 + G.day;
   G.stores[0].newCustomers = (G.stores[0].newCustomers||0) + 1;
   G.stores[0].customers = (G.stores[0].newCustomers||0) + (G.stores[0].regulars||0);
-  addStory('田村あかりを昼スタッフとして採用した。10〜15時。みどりと二人で昼のピークを支えてもらえる体制になった。','highlight');
-  addNews('👩‍🍳 田村あかり 採用（10〜15時・月給¥75,000）');
+  addStory('田村あかりを昼スタッフとして採用した。11〜17時。みどりと二人で昼のピークを支えてもらえる体制になった。','highlight');
+  addNews(`👩‍🍳 田村あかり 採用（11〜17時・月給${_yen(HIRE_TERMS.tamura.salary)}）`);
   notify('田村あかりを採用！昼のピーク対応が安定します', 'gold');
   renderTab();
 }
@@ -15121,7 +15760,7 @@ function showMidoriEvent(){
       </div>
       <div style="display:flex;flex-direction:column;gap:8px">
         <button class="choice-btn" onclick="hireMidori()">
-          <div class="choice-lbl">👩 採用する（9〜15時・月給 ¥95,000）</div>
+          <div class="choice-lbl">👩 採用する（9〜15時・月給 ${_yen(HIRE_TERMS.midori.salary)}）</div>
           <div class="choice-eff">午前〜昼の接客をカバー / AP消費が軽減</div>
         </button>
         <button class="choice-btn" onclick="document.getElementById('event-modal').style.display='none';renderTab()">
@@ -15141,12 +15780,12 @@ function hireMidori(){
     bio:'シングルマザー。小学3年生の娘を育てながら9〜15時で働く。接客が丁寧で常連に評判が良い。',
     dream:'「娘に大学へ行かせてやりたい。そのために稼がなきゃ」',
     skills:{service:68, cooking:55, management:40},
-    daysWorked:0, salary:95000, growthPts:0, nextLevel:50, burden:10, satisfaction:75,
+    daysWorked:0, salary:HIRE_TERMS.midori.salary, growthPts:0, nextLevel:50, burden:10, satisfaction:75,
   });
   // 営業方針は自動では変えない(採用と営業委任は別の経営判断。オーナーが店頭に立つ方針のままなら、採用後も共同営業を続ける)
   G.staffUnlocked = true;       // 人材タブ解放
   addStory('佐々木みどりを採用した。9〜15時の勤務。午前から昼の時間帯を支えてもらえる。15時以降はまだ一人だが、これで少し息ができる。','highlight');
-  addNews('👩 佐々木みどり 採用（9〜15時・月給¥95,000）');
+  addNews(`👩 佐々木みどり 採用（9〜15時・月給${_yen(HIRE_TERMS.midori.salary)}）`);
   notify('みどりを採用！人材タブが解放されました','gold');
   // ご縁ノートに登録
   if(G.characters && G.characters.midori){
@@ -16932,17 +17571,20 @@ function showNewStoreManagerModal(si){
   const arubaito = G.staff.find(s => s.type === 'arubaito');
   const otherStaff = G.staff.filter(s => s.name !== '佐々木みどり' && s.type !== 'arubaito');
 
-  const midoriOpt = midori ? `
+  // 夕方担当のいる店舗の最後の昼勤務者は、新店舗の責任者として異動できない(理由を表示して押せなくする)
+  const _blockedOpt = (x) => `<div style="font-size:11px;color:var(--muted);background:var(--bg2);border-radius:8px;padding:8px 10px;line-height:1.6">${x.emoji||'👤'} ${x.name}は異動できません。<br>${_transferBlock(x, store)}</div>`;
+  const midoriOpt = midori ? (_transferBlock(midori, store) ? _blockedOpt(midori) : `
     <button class="choice-btn" onclick="assignManagerToNewStore('midori',${si})">
       <div class="choice-lbl">👩 みどりを異動させる（${midori.title}）</div>
       <div class="choice-eff" style="color:var(--orange)">2号店の立ち上がり安定・1号店 客数-20%・常連満足-10</div>
-    </button>` : '';
+    </button>`) : '';
+  // 坂本は夕方(17〜21時)だけの勤務で、昼の店を任せられないため、新店舗の責任者の候補にしない(通常の異動は店舗タブの「異動」から可能)
   const arubaitoOpt = arubaito ? `
-    <button class="choice-btn" onclick="assignManagerToNewStore('arubaito',${si})">
-      <div class="choice-lbl">${arubaito.emoji} ${arubaito.name}を異動（${arubaito.title}）</div>
-      <div class="choice-eff" style="color:var(--orange)">経験不足・1号店 夕方体制に影響</div>
-    </button>` : '';
-  const otherOpts = otherStaff.map(s => `
+    <div style="font-size:11px;color:var(--muted);background:var(--bg2);border-radius:8px;padding:8px 10px;line-height:1.6">
+      ${arubaito.emoji} ${arubaito.name}は夕方(17〜21時)だけの勤務のため、新店舗の責任者にはできません。<br>
+      夕方営業を新店舗に移したいときは、店舗タブから通常の異動ができます。
+    </div>` : '';
+  const otherOpts = otherStaff.map(s => _transferBlock(s, store) ? _blockedOpt(s) : `
     <button class="choice-btn" onclick="assignManagerToNewStore('staff_${s.id}',${si})">
       <div class="choice-lbl">${s.emoji||'👤'} ${s.name}を異動（${s.title}）</div>
       <div class="choice-eff" style="color:var(--orange)">${s.store} の客数-15%</div>
@@ -16972,6 +17614,9 @@ function showNewStoreManagerModal(si){
 
 function assignManagerToNewStore(choice, si){
   const store = G.stores[si];
+  // 夕方担当のいる店舗の最後の昼勤務者は異動できない(旧画面が残っていた場合の保険)
+  const _mvId = choice === 'midori' ? (G.staff.find(s => s.name === '佐々木みどり')||{}).id : (choice.startsWith('staff_') ? parseInt(choice.split('_')[1]) : null);
+  if(_mvId != null){ const _mv = G.staff.find(s => s.id === _mvId); const _b = _transferBlock(_mv, store); if(_b){ notify(_b, 'warn'); return; } }
   closeActionModal();
   if(choice === 'midori'){
     const midori = G.staff.find(s => s.name === '佐々木みどり');
@@ -16990,8 +17635,9 @@ function assignManagerToNewStore(choice, si){
       notify(`みどりを${store.name}に配置しました`,'gold');
     }
   } else if(choice === 'arubaito'){
-    const s = G.staff.find(st => st.type === 'arubaito');
-    if(s){ transferStaffSilent(s.id, si, '夕方体制が1号店から抜ける'); }
+    // 夕方勤務の坂本は新店舗の責任者にできない(選択肢は出さない。旧画面が残っていた場合の保険)
+    notify('坂本さんは夕方だけの勤務のため、新店舗の責任者にはできません','warn');
+    return;
   } else if(choice.startsWith('staff_')){
     const id = parseInt(choice.split('_')[1]);
     transferStaffSilent(id, si, '1号店の人手が減る');
@@ -17014,7 +17660,7 @@ function transferStaffSilent(staffId, toSi, impactNote){
   const fromStore = G.stores.find(s => s.name === fromStoreName);
   const toStore = G.stores[toSi];
   staff.store = toStore.name;
-  toStore.policy = 'staff'; // 配置先の方針をスタッフ運営に切り替え
+  if(!_isEveningStaff(staff)) toStore.policy = 'staff'; // 配置先の方針をスタッフ運営に切り替え(夕方勤務の坂本は昼の店を任せられないため変えない)
   if(fromStore && fromStore !== toStore){
     fromStore.newCustomers = Math.max(3, Math.round((fromStore.newCustomers||10) * 0.85));
     fromStore.customers = fromStore.newCustomers + (fromStore.regulars||0);
@@ -17029,12 +17675,30 @@ function showTransferConfirm(staffId, toSi){
   const staff = G.staff.find(s => s.id === staffId);
   const toStore = G.stores[toSi];
   if(!staff || !toStore) return;
+  const _blk = _transferBlock(staff, toStore);
+  if(_blk){   // 異動できない理由を表示して、確定ボタンは出さない
+    showActionModal(`
+      <div class="modal-title">👔 スタッフ異動</div>
+      <div class="modal-body" style="line-height:1.8"><strong>${staff.name}</strong>（${staff.title}）を<strong>${toStore.name}</strong>へ異動することはできません。<br><br><span style="color:var(--orange)">⚠ ${_blk}</span></div>
+      <div class="modal-choices"><button class="choice-btn" onclick="closeActionModal()"><div class="choice-lbl">閉じる</div><div class="choice-eff"></div></button></div>`);
+    return;
+  }
+  // 夕方勤務(坂本)の異動: 夕方営業が異動先に移ること・異動元の夕方が閉まること・昼勤務者がいない店舗の注意を示す
+  let _eveNote = '';
+  if(_isEveningStaff(staff)){
+    _eveNote = `<div style="margin-top:8px;padding:8px 10px;background:var(--bg2);border-radius:8px;font-size:12px;line-height:1.7">
+        🌙 ${staff.name}は夕方(17〜21時)だけの勤務です。<br>
+        ・<strong>${toStore.name}</strong>で夕方営業ができるようになります<br>
+        ・<strong>${staff.store}</strong>では夕方営業ができなくなります(夕方は閉店)<br>
+        ・昼の接客能力・昼の人手には数えません${_hasDayStaff(toStore.name) ? '' : `<br><span style="color:var(--orange)">⚠ ${toStore.name}には昼の勤務者がいません。オーナーが不在の日は昼の営業ができません(夕方のみ営業)。</span>`}
+      </div>`;
+  }
   showActionModal(`
     <div class="modal-title">👔 スタッフ異動</div>
     <div class="modal-body" style="line-height:1.8">
       <strong>${staff.name}</strong>（${staff.title}）を<br>
       <strong>${staff.store}</strong> → <strong>${toStore.name}</strong> へ異動します。<br><br>
-      <span style="color:var(--orange)">⚠ 異動元の客数が一時的に減少します（-3人・満足度-8）</span>
+      <span style="color:var(--orange)">⚠ 異動元の客数が一時的に減少します（-3人・満足度-8）</span>${_eveNote}
     </div>
     <div class="modal-choices">
       <button class="choice-btn" onclick="transferStaff(${staffId},${toSi})">
@@ -17055,14 +17719,21 @@ function transferStaff(staffId, toSi){
   const fromStore = G.stores.find(s => s.name === fromStoreName);
   const toStore = G.stores[toSi];
   if(!toStore){ notify('店舗が見つかりません','warn'); return; }
+  const _blk = _transferBlock(staff, toStore);
+  if(_blk){ closeActionModal(); notify(_blk, 'warn'); return; }   // 確認画面を経由しない呼び出しへの保険
   staff.store = toStore.name;
-  toStore.policy = 'staff'; // 配置先の方針をスタッフ運営に切り替え
+  // 配置先の方針をスタッフ運営に切り替える。夕方勤務の坂本は昼の店を任せられないため、営業方針は変えない(昼の営業はオーナー等が続ける)
+  if(!_isEveningStaff(staff)) toStore.policy = 'staff';
   // 異動元の店舗に影響（客足が下がる）
   if(fromStore && fromStore !== toStore){
     fromStore.newCustomers = Math.max(3, (fromStore.newCustomers||10) - 3);
     fromStore.customers = fromStore.newCustomers + (fromStore.regulars||0);
     fromStore.satisfaction = Math.max(20, (fromStore.satisfaction||70) - 8);
-    addStory(`${staff.name}を${fromStoreName}から${toStore.name}へ異動した。${fromStoreName}は一時的に客足が落ち着いた。`, 'normal');
+    if(_isEveningStaff(staff)){
+      addStory(`${staff.name}を${fromStoreName}から${toStore.name}へ異動した。夕方の営業は${toStore.name}に移り、${fromStoreName}の夕方は閉まる。`, 'normal');
+    } else {
+      addStory(`${staff.name}を${fromStoreName}から${toStore.name}へ異動した。${fromStoreName}は一時的に客足が落ち着いた。`, 'normal');
+    }
     addNews(`👔 ${staff.name} ${fromStoreName}→${toStore.name} 異動`);
   } else {
     addStory(`${staff.name}を${toStore.name}に配置した。`, 'normal');
@@ -18215,7 +18886,7 @@ function renderHome(){
       <div class="metrics-grid">
         <div class="metric-card"><div class="metric-v" style="color:${profit>=0?'var(--gr)':'var(--orange)'}">${profit>=0?'+':''}${fmt(profit)}</div><div class="metric-l">日次利益</div></div>
         <div class="metric-card"><div class="metric-v">${occupiedRooms()}/${totalRooms()}</div><div class="metric-l">入居室数</div></div>
-        <div class="metric-card"><div class="metric-v">${G.stores.reduce((s,st)=>s+st.customers,0)}人</div><div class="metric-l">日次来客数</div></div>
+        <div class="metric-card"><div class="metric-v">${_totalExpectedCustomers()}人</div><div class="metric-l">1日の来客見込み</div></div>
         <div class="metric-card"><div class="metric-v">${G.graduations}</div><div class="metric-l">独立オーナー育成数</div></div>
       </div>
       <div class="phase-banner" style="margin-bottom:10px">
@@ -18397,8 +19068,8 @@ function renderHome(){
         <div class="metric-l">入居室数</div>
       </div>
       <div class="metric-card">
-        <div class="metric-v">${G.stores.reduce((s,st)=>s+st.customers,0)}人</div>
-        <div class="metric-l">日次来客数</div>
+        <div class="metric-v">${_totalExpectedCustomers()}人</div>
+        <div class="metric-l">1日の来客見込み</div>
       </div>
       <div class="metric-card">
         <div class="metric-v">${G.graduations}</div>
@@ -18443,7 +19114,7 @@ function _storePolicyPickerHtml(s, si, hasStaff){
         const staffLocked = !hasStaff;
         const _storeManager = G.staff.find(st => st.store === s.name && st.title === '店長');
         const policyOptions = [
-          { key:'owner', icon:'🧑‍🍳', label:'オーナーが店頭に立つ', sub: hasStaff ? 'スタッフと共同で営業します。責任者不在による来客数の減少はありません。' : (G.staff.some(st => st.store === s.name) ? 'オーナーが店頭に立ちます。責任者不在による来客数の減少はありません。' : 'オーナーが接客します。責任者不在による来客数の減少はありません。毎日AP-4がかかります(店頭での接客対応)。'), locked: false },
+          { key:'owner', icon:'🧑‍🍳', label:'オーナーが店頭に立つ', sub: hasStaff ? 'スタッフと共同で営業します。責任者不在による来客数の減少はありません。' : (_hasDayStaff(s.name) ? 'オーナーが店頭に立ちます。責任者不在による来客数の減少はありません。' : 'オーナーが接客します。責任者不在による来客数の減少はありません。毎日AP-4がかかります(店頭での接客対応)。'), locked: false },
           { key:'staff', icon: _storeManager ? '🏪' : '👩',
             label: _storeManager ? `店長（${_storeManager.name}）に委任する` : 'スタッフに任せる',
             sub: _storeManager ? '責任者不在による来客数の減少はありません。店舗の日常案件を週2件まで自動で処理します。' : (hasStaff ? '責任者不在のため、来客見込みが20%減少します。店長に昇格すると、この減少はなくなります。人件費は変わりません。' : '🔒 スタッフがいません'),
@@ -18473,19 +19144,58 @@ function _storePolicyPickerHtml(s, si, hasStaff){
         </div>`;
 }
 
+// 店舗タブの「昼/夕方」の営業状態・来客見込み・売上と利益の見込み。表示する数値はすべて getStoreCustomerOutlook / getStoreEveningOutlook / calcDailyRevenue の結果(UI側で計算式を持たない)。
+// 夕方の閉店は「夕方だけ」の状態で、店舗全体の休業とは別(昼の営業には影響しない)。
+function _storeDayEveningHtml(s){
+  const day = getStoreCustomerOutlook(s, { forecast:true });
+  const eve = getStoreEveningOutlook(s, { forecast:true });
+  const eveNow = getStoreEveningOutlook(s);   // 本日の実態(欠勤を反映)
+  const full = calcDailyRevenue({ forecast:true, storeName:s.name });
+  const evRevDay = full.eveningRev;
+  const dayRevDay = full.storeRev - evRevDay;
+  const sak = (G.staff || []).find(st => st.store === s.name && _isEveningStaff(st));
+  const dayClosed = day.status === 'closed';
+  // 店舗タブは「営業状態・来客見込み・売上見込み」だけを見せる。接客能力・夕方需要の内訳・食材費・使用率などの詳細は人材タブ/採用画面で確認する
+  const dayState = dayClosed
+    ? (({ policyClosed:'臨時休業中', tempClosed:'休業中' })[day.reason] || '閉店中')
+    : (({ reduced:'営業中（責任者不在）', unstaffed:'営業中（スタッフ不在）' })[day.status] || '営業中');
+  let eveState, eveReason = '';
+  if(eve.open){
+    eveState = '営業中';
+    if(eveNow.reason === 'absent') eveReason = `本日は${sak ? sak.name.replace(' ','') : '担当者'}がお休み`;
+  } else {
+    eveState = ({ policyClosed:'休業中', tempClosed:'休業中' })[eve.reason] || '閉店中';
+    eveReason = ({ noEveningStaff:'夕方担当スタッフ未採用', absent:'本日は担当者がお休み' })[eve.reason] || '';
+  }
+  const sub = 'font-size:10px;color:var(--muted)';
+  const box = (title, hours, state, open, expected, revenue, reason, tint) => `<div style="flex:1;background:${tint ? '#f0faf4' : 'var(--bg2)'};border-radius:8px;padding:8px;${tint ? 'border:1px solid #c8e6c9' : ''}">
+      <div style="font-size:11px;font-weight:700;margin-bottom:3px">${title} <span style="font-weight:400;${sub}">${hours}</span></div>
+      <div style="font-size:12px;${open ? '' : 'color:var(--muted)'}">${state}</div>
+      ${open
+        ? `<div style="margin-top:4px"><span style="font-size:22px;font-weight:700;color:var(--gr3)">${expected}</span><span style="font-size:11px;color:var(--gr3)">人/日</span> <span style="${sub}">来客見込み</span></div>
+           <div style="${sub};margin-top:2px">売上見込み ${fmt(revenue)}/日</div>`
+        : ''}
+      ${reason ? `<div style="${sub};margin-top:3px">${reason}</div>` : ''}
+    </div>`;
+  const dayBox = box('☀️ 昼', '（〜17時）', dayState, !dayClosed, day.expected, dayRevDay, '', !dayClosed);
+  const eveBox = box('🌙 夕方', '（17〜21時）', eveState, eve.open, eve.expected, evRevDay, eveReason, eve.open);
+  return `<div style="display:flex;gap:6px;margin:8px 0">${dayBox}${eveBox}</div>
+      <div style="font-size:10px;color:var(--muted);margin-bottom:6px">※ 1日あたりの営業見込みです(通常の人員配置での概算。実績ではありません)。</div>`;
+}
+
 function renderStore(){
   const si=G.selStore, s=G.stores[si];
   const tabs=G.stores.map((st,i)=>`
     <button class="sel-tab ${i===si?'active':''}" onclick="G.selStore=${i};renderTab()">${st.name}</button>
   `).join('');
-  const totalCust=(s.newCustomers||s.customers)+(s.regulars||0);
+  const totalCust=_storeBaseCustomers(s);
   const _olStore=getStoreCustomerOutlook(s,{forecast:true});
   const custForCalc=_olStore.status==='closed' ? totalCust : _olStore.expected;   // 営業状態の補正と接客能力を反映した来客見込み(売上計算と同じ)
   const unitP = s.unitPrice || 700;
-  const dailyRev = s.isOpen && s.menu && s.menu.length > 0
-    ? Math.round(custForCalc * unitP + (s.monthlyBonus||0)/30)
-    : 0;
-  const dailyExp=s.staffCost+s.ingredientCost+Math.round(s.rent/30)+G.staff.filter(st=>st.store===s.name).reduce((a,st)=>a+Math.round(st.salary/30),0);
+  // 収益/日・利益/日: 営業計算(calcDailyRevenue・店舗単体)と同じ結果。昼+夕方の売上、食材費、家賃、担当スタッフの給与(日割り)、季節係数、昼のスタッフ補正を含む。
+  const _calcStore = (s.isOpen && s.menu && s.menu.length > 0) ? calcDailyRevenue({ forecast:true, storeName:s.name }) : null;
+  const dailyRev = _calcStore ? _calcStore.rev : 0;
+  const dailyExp = _calcStore ? _calcStore.exp : 0;
   const satColor=s.satisfaction>70?'#4CAF50':s.satisfaction>45?'#FFC107':'#F44336';
   // ─── 店舗案件セクション ───
   const _storeIdx = si; // 現在選択中の店舗インデックス（クロージャ用）
@@ -18526,15 +19236,16 @@ function renderStore(){
       </button>
     </div>` : ''}
     <div class="card">
-      ${_renderStoreMiniature(s)}
+      ${_renderStoreMiniatureBlock(s)}
       <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px">
         <div>
           <div style="font-size:16px;font-weight:700">${s.name}</div>
           <div style="font-size:11px;color:var(--muted)">📍${s.region} ・ Lv.${s.level}</div>
         </div>
         ${(()=>{
-          const _sRev = s.isOpen && s.menu && s.menu.length > 0 ? Math.round(custForCalc * unitP) : 0;
-          const _sCost = (s.dailyPrepCost != null ? (s.dailyPrepCost + custForCalc*(s.ingredientCostPerCustomer||0)) : (s.ingredientCost||0)) + Math.round(s.rent/30); // Balance v0.2-model-1
+          // 採算の目安(給与を除く売上−食材費−家賃): 営業計算と同じ結果(夕方営業を含む)
+          const _sRev = _calcStore ? _calcStore.storeRev : 0;
+          const _sCost = _calcStore ? (_calcStore.ingredientCost + Math.round(s.rent/30)) : 0;
           const _sProfit = _sRev - _sCost;
           const _margin = _sRev > 0 ? _sProfit / _sRev : -1;
           const [_bc,_bt] = _margin >= 0.2 ? ['badge-g','🎉 地域の人気店'] : _margin >= 0.1 ? ['badge-g','😊 安定経営'] : _margin >= 0 ? ['badge-w','🌱 軌道に乗り始めた'] : ['badge-r','⚠ 採算ラインに届いていない'];
@@ -18555,7 +19266,7 @@ function renderStore(){
       <div style="display:flex;gap:6px;margin-bottom:12px">
         <div style="flex:1;background:var(--bg2);border-radius:8px;padding:8px;text-align:center">
           <div style="font-size:14px;font-weight:700">${s.newCustomers||Math.floor(totalCust*0.7)}人</div>
-          <div style="font-size:9px;color:var(--muted)">新規客/日</div>
+          <div style="font-size:9px;color:var(--muted)">新規客</div>
         </div>
         <div style="flex:1;background:#f0faf4;border-radius:8px;padding:8px;text-align:center;border:1px solid #c8e6c9">
           <div style="font-size:14px;font-weight:700;color:var(--gr3)">${s.regulars||0}人</div>
@@ -18564,10 +19275,15 @@ function renderStore(){
         </div>
         <div style="flex:1;background:var(--bg2);border-radius:8px;padding:8px;text-align:center">
           <div style="font-size:14px;font-weight:700">${totalCust}人</div>
-          <div style="font-size:9px;color:var(--muted)">合計/日</div>
+          <div style="font-size:9px;color:var(--muted)">集客力</div>
+        </div>
+        <div style="flex:1;background:#f0faf4;border-radius:8px;padding:8px;text-align:center;border:1px solid #c8e6c9">
+          <div style="font-size:14px;font-weight:700;color:var(--gr3)">${(_olStore.status==='closed' ? 0 : _olStore.expected) + getStoreEveningOutlook(s,{forecast:true}).expected}人</div>
+          <div style="font-size:9px;color:var(--gr3)">来客見込み<br>(昼夕合計)</div>
         </div>
       </div>
-      <div class="row"><span class="row-lbl">客単価</span><span class="row-val">¥${fmt(unitP)}</span></div>
+      ${_storeDayEveningHtml(s)}
+      <div class="row"><span class="row-lbl">客単価</span><span class="row-val">${fmt(unitP)}</span></div>
       <div class="row"><span class="row-lbl">顧客満足度</span><span class="row-val">${Math.round(s.satisfaction)}%</span></div>
       <div class="gauge-bar" style="height:8px;margin-top:3px">
         <div class="gauge-fill" style="width:${s.satisfaction}%;background:${satColor}"></div>
@@ -18819,7 +19535,8 @@ function renderStore(){
         return `<div style="font-size:11px;color:var(--muted);padding:4px 0;text-align:center">↑ 上のボタンから再開できます</div>`;
       }
       const _unavailCard = G.staffUnavailableToday || [];
-      const hasStaff = G.staff.some(st => st.store === s.name && !_unavailCard.includes(st.name));
+      // 昼の勤務者がいるか(夕方勤務の坂本は数えない。坂本だけの店舗は昼のスタッフ未配置として扱う)
+      const hasStaff = G.staff.some(st => st.store === s.name && !_isEveningStaff(st) && !_unavailCard.includes(st.name));
       // 2号店以降でスタッフ未配置の場合、採用 or 異動を促す
       if(si > 0 && !hasStaff && s.isOpen){
         const transferable = G.staff.filter(st => st.store !== s.name);
@@ -18840,7 +19557,7 @@ function renderStore(){
           ${transferBtns}
         </div>`;
       }
-      const _activeStaff = G.staff.filter(st => st.store === s.name && !_unavailCard.includes(st.name));
+      const _activeStaff = G.staff.filter(st => st.store === s.name && !_isEveningStaff(st) && !_unavailCard.includes(st.name));   // 昼に接客中のスタッフ(夕方の坂本は含めない)
       const staffName = _activeStaff.length > 0 ? _activeStaff[0].name : null;
       const _unavailStaff = G.staff.filter(st => st.store === s.name && _unavailCard.includes(st.name));
       if(hasStaff){
@@ -18849,7 +19566,7 @@ function renderStore(){
           <span style="font-size:22px">👩</span>
           <div>
             <div style="font-size:13px;font-weight:700;color:var(--gr3)">${_staffLabel}が接客中</div>
-            <div style="font-size:11px;color:var(--muted)">客数${s.customers}人/日 ✅ 自動対応中 — あなたのAPは他の仕事へ${_unavailStaff.length > 0 ? `（${_unavailStaff.map(st=>st.name).join('・')}は本日お休み）` : ''}</div>
+            <div style="font-size:11px;color:var(--muted)">来客見込み${getStoreCustomerOutlook(s,{forecast:true}).expected}人/日 ✅ 自動対応中 — あなたのAPは他の仕事へ${_unavailStaff.length > 0 ? `（${_unavailStaff.map(st=>st.name).join('・')}は本日お休み）` : ''}</div>
           </div>
         </div>` + _storePolicyPickerHtml(s, si, hasStaff);
       } else if(s.servedToday){
@@ -19088,6 +19805,72 @@ function renderRegion(){
 }
 
 // ─────────── RENDER STAFF ───────────
+// ── 人材タブ「店舗の集客・接客状況」カード ──
+// 表示する数値はすべて getStoreCustomerOutlook(s,{forecast:true}) と _bustleOf(s,{forecast:true}) の結果(売上予測と同じ前提=通常の人員配置)。UI側で計算式を持たない。
+// 選択中の店舗は画面上だけの状態(保存しない)。
+let _staffCardSi = 0;
+function setStaffCardStore(i){ _staffCardSi = i; renderTab(); }
+function renderStaffStatusCard(){
+  const stores = G.stores || [];
+  if(!stores.length) return '';
+  const si = Math.min(_staffCardSi, stores.length-1), s = stores[si];
+  const opt = { forecast:true };
+  const ol = getStoreCustomerOutlook(s, opt), bo = _bustleOf(s, opt);
+  const evo = getStoreEveningOutlook(s, opt);   // 夕方営業(坂本)。昼の数値(ol)とは別に表示する
+  const closed = ol.status === 'closed';
+  const staff = (G.staff||[]).filter(st => st.store === s.name);
+  const absent = staff.filter(st => (G.staffUnavailableToday||[]).includes(st.name));
+  const LV = { quiet:['閑散','#8A8F8A'], normal:['通常','var(--blue)'], busy:['繁盛','var(--gr)'] };
+  const ST = { surplus:['余裕あり','#E8F5E9','var(--gr3)'], fit:['適正','#E8F5E9','var(--gr3)'], full:['手一杯','#FFF3C4','#7A4A12'], short:['不足','#F3E7D6','#7A4A12'] };
+  const lv = LV[bo.level], stt = ST[ol.staffState];
+  const mx = Math.max(ol.potential, ol.capacity, ol.expected, 1), W = v => Math.round(v/mx*100)+'%';
+  const bar = (label, v, color, strong) => `<div style="font-size:10px;color:var(--muted);display:flex;justify-content:space-between"><span>${label}</span><span${strong?' style="font-weight:700;color:var(--gr3)"':''}>${v}人</span></div>
+      <div class="skill-bar" style="height:8px;margin:2px 0 6px"><div class="skill-fill" style="width:${W(v)};background:${color}"></div></div>`;
+  const reasonText = { notOpen:'開店前のため、来客見込みはありません。', policyClosed:'臨時休業中のため、来客見込みはありません。営業を再開すると、集客力と接客能力に応じた来客見込みが表示されます。',
+    tempClosed:'この店舗は現在休業中のため、来客見込みはありません。', noOperator:'昼の責任者・スタッフが不在で営業できない状態のため、昼の来客見込みはありません。' };
+  let note;
+  if(closed) note = reasonText[ol.reason] || '休業中のため、来客見込みはありません。';
+  else if(ol.staffState === 'short') note = `集客力が接客能力を${ol.capLimited}人上回っています。その分は、現在の人員体制では受け入れられません。体制をどうするかは、経営方針しだいです。`;
+  else if(ol.staffState === 'full') note = '接客能力を使い切っています。集客力がさらに増えると、受け入れられない分が出ます。';
+  else if(ol.staffState === 'fit') note = '集客力と接客能力のバランスがとれています。';
+  else note = '接客能力に余裕があります。集客を伸ばす・いまの体制を保つ、どちらも選べます。';
+  const reducedLabel = ol.status === 'unstaffed' ? 'スタッフ運営でスタッフ不在による来客見込みの減少' : '責任者不在による来客見込みの減少';
+  const tabs = stores.length > 1 ? `<div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap">${stores.map((x,k)=>`<button class="sel-tab ${k===si?'active':''}" onclick="setStaffCardStore(${k})">${x.name}</button>`).join('')}</div>` : '';
+  return `<div class="card" style="background:var(--warm);border-color:#DDD0B0;padding:14px 14px 12px">
+    <div class="card-ttl" style="margin-bottom:2px">🏪 店舗の集客・接客状況</div>
+    <div style="font-size:10px;color:var(--muted);margin-bottom:8px;line-height:1.5">通常の人員配置での、1日あたりの見込みです(当日の欠勤・応援は含みません)。</div>
+    ${tabs}
+    <div style="display:flex;gap:6px;flex-wrap:wrap;font-size:11px;margin-bottom:8px;align-items:center">
+      <span style="padding:3px 9px;border-radius:99px;background:var(--gr);color:#fff;font-weight:700">${s.name}</span>
+      <span style="padding:3px 9px;border-radius:99px;background:#fff;border:1px solid var(--border);font-weight:700">昼${ol.staffCount}人体制</span>
+      <span style="padding:3px 9px;border-radius:99px;background:${evo.open?'#E8F5E9':'#EEE'};color:${evo.open?'var(--gr3)':'#666'};font-weight:700">夕方: ${evo.open?'営業中':'閉店'}</span>
+      ${closed ? '<span style="padding:3px 9px;border-radius:99px;background:#EEE;color:#666;font-weight:700">休業中</span>' : `<span style="padding:3px 9px;border-radius:99px;border:1px solid ${lv[1]};color:${lv[1]};font-weight:700">繁盛度: ${lv[0]}</span><span style="padding:3px 9px;border-radius:99px;background:${stt[1]};color:${stt[2]};font-weight:700">人員状態: ${stt[0]}</span>`}
+    </div>
+    ${staff.length ? `<div style="font-size:11px;color:var(--muted);margin-bottom:8px;line-height:1.5">${staff.map(x=>x.name.replace(' ','') + (_isEveningStaff(x) ? '（夕方）' : '')).join('・')}</div>` :`<div style="font-size:11px;color:var(--muted);margin-bottom:8px">${closed ? 'スタッフはいません' : (s.policy==='staff' ? 'スタッフがいません(営業方針がスタッフ運営のため、来客見込みが半分になります)' : 'スタッフはいません(オーナーが営業)')}</div>`}
+    <div style="background:#fff;border-radius:10px;padding:10px 12px;border:1px solid var(--border)">
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:8px">
+        <div><div style="font-size:10px;color:var(--muted)">集客力</div><div style="font-size:18px;font-weight:700">${ol.potential}<span style="font-size:10px;font-weight:400"> 人</span></div></div>
+        <div style="text-align:center"><div style="font-size:10px;color:var(--muted)">昼の接客能力</div><div style="font-size:18px;font-weight:700;color:var(--gold)">${closed ? 0 : ol.capacity}<span style="font-size:10px;font-weight:400"> 人</span></div></div>
+        <div style="text-align:right"><div style="font-size:10px;color:var(--muted)">昼の来客見込み</div><div style="font-size:18px;font-weight:700;color:var(--gr3)">${ol.expected}<span style="font-size:10px;font-weight:400"> 人</span></div></div>
+      </div>
+      ${bar('集客力', ol.potential, '#B5A88A')}${bar('昼の接客能力', closed ? 0 : ol.capacity, 'var(--gold2)')}${bar('昼の来客見込み', ol.expected, 'var(--gr)', true)}
+      <div style="display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--border);padding-top:8px;font-size:11px;margin-top:2px">
+        <div><div style="color:var(--muted);font-size:10px">昼の接客能力使用率</div><div style="font-weight:700;font-size:15px">${closed ? '—' : ol.usage+'%'}</div></div>
+        <div style="text-align:right"><div style="color:var(--muted);font-size:10px">昼の人手不足による受け入れ制限</div><div style="font-weight:700;font-size:15px;color:${ol.capLimited>0?'var(--orange)':'var(--gr)'}">${closed ? '—' : (ol.capLimited>0 ? ol.capLimited+'人' : 'なし')}</div></div>
+      </div>
+      ${ol.reducedLoss > 0 ? `<div style="display:flex;justify-content:space-between;gap:8px;font-size:11px;margin-top:8px;color:#7A4A12"><span>${reducedLabel}</span><span style="font-weight:700;white-space:nowrap">-${ol.reducedLoss}人</span></div>` : ''}
+      <div style="margin-top:8px;border-radius:8px;padding:7px 9px;font-size:11px;line-height:1.6;background:${closed?'#EEE':stt[1]};color:${closed?'#555':stt[2]}">${note}</div>
+      <div style="margin-top:8px;border-top:1px solid var(--border);padding-top:8px;font-size:11px;line-height:1.6;display:flex;justify-content:space-between;gap:8px">
+        <span>🌙 夕方（17〜21時）</span>
+        <span style="font-weight:700;text-align:right">${evo.open ? `来客見込み ${evo.expected}人/日（需要${evo.demand}人・上限${evo.capacity}人）` : (evo.reason==='noEveningStaff' ? '閉店中（夕方の勤務者なし）' : '閉店中')}</span>
+      </div>
+      <div style="font-size:10px;color:var(--muted);margin-top:2px">夕方の需要は集客力から求めます。昼の接客能力・人員状態には夕方の勤務者を含みません。</div>
+    </div>
+    <div style="font-size:10px;color:var(--muted);margin-top:7px;display:flex;justify-content:space-between;gap:8px"><span>スタッフ月給の合計</span><span style="font-weight:700">${ol.monthlySalary ? fmt(ol.monthlySalary)+'/月' : 'なし'}</span></div>
+    ${absent.length ? `<div style="font-size:10px;color:var(--muted);margin-top:4px;line-height:1.5">本日欠勤: ${absent.map(x=>x.name.replace(' ','')).join('・')}(上の数値は通常の人員配置のものです)</div>` : ''}
+  </div>`;
+}
+
 function renderStaff(){
   const lvColors=['','var(--muted)','var(--blue)','var(--gr)','var(--gold)','var(--red)'];
   return `
@@ -19100,8 +19883,12 @@ function renderStaff(){
       </div>
     </div>
 
+    ${renderStaffStatusCard()}
+
     ${G.staff.map(s=>{
-      const _sPortraitUrl = s.name === '佐々木みどり' ? CHARACTER_PORTRAITS.midori : null;
+      const _sPortraitUrl = s.name === '佐々木みどり' ? CHARACTER_PORTRAITS.midori
+        : s.name === '田村 あかり' ? CHARACTER_PORTRAITS.tamura
+        : s.name === '坂本 大樹' ? CHARACTER_PORTRAITS.sakamoto : null;
       const _sAvatarHtml = _sPortraitUrl
         ? `<img class="character-portrait character-portrait--staff" src="${_sPortraitUrl}" alt="${s.name}" onerror="this.outerHTML='<div class=\\'staff-av\\'>${s.emoji}</div>'">`
         : `<div class="staff-av">${s.emoji}</div>`;
@@ -19117,6 +19904,7 @@ function renderStaff(){
             ${s.promotionCandidate ? `<span style="background:#FFF9C4;color:#795548;border-radius:10px;padding:2px 8px;font-size:10px;font-weight:700">⭐ 昇格候補</span>` : ''}
           </div>
           <div class="staff-meta">${s.age}歳 ・ 在籍${s.daysWorked}日 ・ ${s.store}</div>
+          <div class="staff-meta" style="margin-top:-2px">${(()=>{ const sh=_staffShift(s); return `🕘 ${sh.band}（${sh.hours}${sh.days?'・'+sh.days:''}） ・ 💴 月給 ${_yen(s.salary)}（契約給与）`; })()}</div>
           <div style="font-size:12px;color:var(--muted);margin-bottom:4px">${s.bio}</div>
           <div class="staff-dream">💭 ${s.dream}</div>
           <div style="margin-top:6px">
@@ -19436,7 +20224,7 @@ function _buildSnapshot(){
   // 店舗ごとの日次粗利
   const storeProfits = G.stores.map(s => {
     if(!s.isOpen || !s.menu || !s.menu.length) return 0;
-    return (s.customers||0) * (s.unitPrice||700) - (s.ingredientCost||0) - (s.staffCost||0)/30;
+    return calcDailyRevenue({ forecast:true, storeName:s.name }).profit;   // 営業計算と同じ結果(昼+夕方・食材費・家賃・担当スタッフの給与)。旧: customers×客単価−ingredientCost(旧原価)
   });
   // 棟ごとの入居率
   const bldOcc = G.buildings.map(b => {
@@ -20858,6 +21646,7 @@ function _normalizeSaveData(){
   G.stores               ||= [];
   G.buildings            ||= [];
   G.staff                ||= [];
+  _normalizeHireTermsSave();   // 田村の人物紹介文・未解決の採用案件(旧文面/旧ペナルティ)。契約給与は変えない
   G.unlockedProducts     ||= [];
   G.tut                  ||= {};
   G.settings             ||= {};
