@@ -226,6 +226,7 @@ body{font-family:'Noto Sans JP',sans-serif;background:var(--bg);color:var(--text
 /* アパート外観(桜橋ハイツ専用・3階建て)。基準340x230を縦横比固定で縮尺。要素は%配置、文字は cqw(未対応環境は px 固定) */
 .apt3f{position:relative;width:100%;aspect-ratio:340/230;overflow:hidden;border-radius:10px;margin-bottom:12px;background:#d6e8ee;container-type:inline-size}
 .apt3f i{position:absolute;display:block}
+.apt-mini .apt3f-t{font-size:5.6px!important;letter-spacing:0!important}
 .apt3f-t{position:absolute;display:flex;align-items:center;justify-content:center;white-space:nowrap;font-weight:400;line-height:1}
 /* 住民歩行(桜橋ハイツ外観): 位置は外観の % 座標。移動と歩行コマの切替は CSS のみ(変数 --aw-x0/--aw-x1 は左位置の始点/終点, --aw-t は移動秒数, --aw-p は2コマ1周の秒数) */
 .apt3f-w{position:absolute;pointer-events:none;animation:aptWalkMove var(--aw-t,8s) linear forwards}
@@ -1014,7 +1015,7 @@ function aptMoveIn(r, tenant, opts){
   tenant.movedInTotalDays = tenant.movedInTotalDays != null ? tenant.movedInTotalDays : _aptTd();
   r.tenant = tenant;
   r.seeking = false; r.seekSince = null; r.lastApplyDay = null; r.nt = null;
-  r.satisfaction = opts.sat != null ? opts.sat : aptInitSat(r);
+  r.satisfaction = opts.sat != null ? opts.sat : Math.min(100, aptInitSat(r) + aptExtInit(_aptExtBuildingOf(r)));   // 集合ポストを交換済みの建物は、新しい入居者の初期満足度が少し高い
   // グレードアップ済みの部屋は、入居7〜21日後に快適さ・感謝のお知らせを1回だけ出す(入居者ごと)
   if(roomGrade(r) === 2 && !tenant.isCharacter && !(opts.noCozy)){ tenant.cozyDay = tenant.movedInTotalDays + 7 + Math.floor(Math.random() * 15); }
   return true;
@@ -1027,6 +1028,7 @@ function onTenantLeft(bi, ri, opt){
   const t = r.tenant, td = _aptTd(), kind = opt.kind || 'unhappy';
   _recordFormerTenant(t.name);
   const wear = aptWear(r, t);
+  try { _aptLogLeave(r, t, kind, kind === 'life' ? (opt.reason || (r.nt && r.nt.reason) || null) : null, td); } catch(e){ console.error('[onTenantLeft] log:', e); }   // Phase4A: 退去記録(入居者・満足度・予告を消す前に)
   r.tenant = null; r.seeking = false; r.nt = null; r.seekSince = null; r.lastApplyDay = null;
   r.rs = 'wait';
   r.rw = { leftDay: td, wear, reportDay: td + 1, reported: false, tenantName: t.name };
@@ -1130,9 +1132,11 @@ function aptOrderFromRoom(bi, ri, plan){
 }
 function _aptFinishRepair(b, bi, r, ri){
   const rw = r.rw || {}, td = _aptTd();
+  const _gFrom = roomGrade(r);   // 工事前のグレード(履歴用)
   if(rw.newGrade === 0 || rw.newGrade === 1 || rw.newGrade === 2) r.grade = rw.newGrade;
   else r.grade = roomGrade(r);
   r.skip = Number.isFinite(rw.newSkip) ? rw.newSkip : (r.skip || 0);
+  try { _aptLogRepair(r, rw, td, _gFrom); } catch(e){ console.error('[_aptFinishRepair] log:', e); }   // Phase4A: 修繕履歴(rw を消す前に1回だけ)
   r.freshUntil = td + 60;
   r.rs = undefined; r.rw = undefined; delete r.rs; delete r.rw;
   r.seeking = false;
@@ -1150,14 +1154,146 @@ function _aptReportReady(r, td){
   if(rw.avoidCase && G.cases.some(c => c.id === rw.avoidCase && !c.resolved) && td < rw.reportCap) return false;   // 採用案件と重ねない(上限まで)
   return true;
 }
+// ═══════════ Phase 4A: 部屋ごとの退去記録・修繕履歴 ═══════════
+//   r.lv 退去記録(最大5件・古い順) {td 退去日, kind 'life'|'early'|'unhappy', name, reason(生活上の退去のみ・他は null), stay(入居日数・不明は null), sat(退去直前の満足度・内部保存のみ), grade, skip}
+//   r.rh 修繕履歴(最大8件・古い順) {left 対応する退去日, order 発注日, done 完了日, plan 0/1/2, cost, days, from, to}
+//   旧セーブには作らない(記録が無い部屋は「まだ記録がありません」)。取れない項目は null のまま推測で埋めない。満足度は画面にも出さない。
+const APT_LV_MAX = 5, APT_RH_MAX = 8;
+const APT_PLAN_NAME = ['最低限の修繕', '標準の原状回復', 'グレードアップ改装'];
+function _aptLogLeave(r, t, kind, reason, td){
+  if(!r || !t) return;
+  if(!Array.isArray(r.lv)) r.lv = [];
+  const last = r.lv[r.lv.length - 1];
+  if(last && last.td === td && last.name === t.name) return;   // 同じ退去を二重に記録しない
+  r.lv.push({
+    td, kind: (kind === 'life' || kind === 'early' || kind === 'unhappy') ? kind : 'early', name: String(t.name || ''),
+    reason: reason ? String(reason) : null,
+    stay: Number.isFinite(t.movedInTotalDays) ? Math.max(0, td - t.movedInTotalDays) : null,
+    sat: Number.isFinite(r.satisfaction) ? Math.round(r.satisfaction) : null,
+    grade: roomGrade(r), skip: r.skip || 0
+  });
+  while(r.lv.length > APT_LV_MAX) r.lv.shift();
+}
+function _aptLogRepair(r, rw, td, gFrom){
+  if(!r || !rw || !(rw.plan === 0 || rw.plan === 1 || rw.plan === 2) || !Number.isFinite(rw.cost)) return;   // 発注情報が無い工事は記録しない(作り話にしない)
+  if(!Array.isArray(r.rh)) r.rh = [];
+  const last = r.rh[r.rh.length - 1];
+  if(last && last.done === td && last.plan === rw.plan && last.order === (Number.isFinite(rw.orderDay) ? rw.orderDay : null)) return;
+  r.rh.push({
+    left: Number.isFinite(rw.leftDay) ? rw.leftDay : null,
+    order: Number.isFinite(rw.orderDay) ? rw.orderDay : null, done: td, plan: rw.plan, cost: rw.cost,
+    days: (Number.isFinite(rw.endDay) && Number.isFinite(rw.orderDay)) ? Math.max(0, rw.endDay - rw.orderDay) : null,
+    from: gFrom, to: roomGrade(r)
+  });
+  while(r.rh.length > APT_RH_MAX) r.rh.shift();
+}
+// 旧セーブ・壊れた値の整理だけ行う(記録を新しく作ることはしない)
+function _aptHistNormalize(){
+  (G.buildings || []).forEach(b => (b.rooms || []).forEach(r => {
+    if(r.lv !== undefined){
+      if(!Array.isArray(r.lv)) delete r.lv;
+      else { r.lv = r.lv.filter(e => e && typeof e === 'object' && Number.isFinite(e.td) && (e.kind === 'life' || e.kind === 'early' || e.kind === 'unhappy')).slice(-APT_LV_MAX); if(!r.lv.length) delete r.lv; }
+    }
+    if(r.rh !== undefined){
+      if(!Array.isArray(r.rh)) delete r.rh;
+      else { r.rh = r.rh.filter(e => e && typeof e === 'object' && Number.isFinite(e.done) && (e.plan === 0 || e.plan === 1 || e.plan === 2)).slice(-APT_RH_MAX); if(!r.rh.length) delete r.rh; }
+    }
+  }));
+}
+function _aptEsc(v){ return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function _aptYearDate(td){ return '第' + (Math.floor((td - 1) / 360) + 1) + '年 ' + _aptDateLabel(td); }   // 年をまたいでも判別できる日付(画面上部と同じ「第N年」)
+function _aptSpanLabel(days){   // 日数→「約N か月」「約N年Mか月」(1年=360日・1か月=30日)
+  if(!(days >= 0)) return '';
+  if(days < 30) return '1か月未満';
+  const m = Math.round(days / 30);
+  if(m < 12) return '約' + m + 'か月';
+  const y = Math.floor(m / 12), mm = m % 12;
+  return '約' + y + '年' + (mm ? mm + 'か月' : '');
+}
+function _aptLeaveLabel(e){
+  if(e.kind === 'life') return e.reason ? e.reason : 'ご事情による退去';
+  if(e.kind === 'unhappy') return '満足度の低下による退去';
+  return '退去のお申し出';
+}
+function _aptHistRow(icon, head, sub){
+  return '<div style="display:flex;gap:8px;padding:7px 0;border-bottom:1px solid var(--border)"><span style="font-size:16px;line-height:1.5">' + icon + '</span>' +
+    '<div style="flex:1;min-width:0;font-size:12px;line-height:1.6"><div>' + head + '</div><div style="color:var(--muted)">' + sub + '</div></div></div>';
+}
+function _aptHistLeaveRow(e){
+  const stay = Number.isFinite(e.stay) ? '／' + _aptSpanLabel(e.stay) + 'お住まい' : '';
+  return _aptHistRow('🚪', '<strong>' + _aptYearDate(e.td) + '</strong>　退去', _aptEsc(_aptCallName(e.name || '入居者')) + stay + '<br>' + _aptEsc(_aptLeaveLabel(e)));
+}
+function _aptHistRepairRow(e){
+  const gn = g => APT_GRADE_NAME[(g === 0 || g === 1 || g === 2) ? g : 1];
+  const grade = (e.from === e.to) ? 'グレード：' + gn(e.to) + '（変わらず）' : 'グレード：' + gn(e.from) + ' → ' + gn(e.to);
+  return _aptHistRow('🔨', '<strong>' + _aptYearDate(e.done) + '</strong>　工事完了',
+    APT_PLAN_NAME[e.plan] + '・' + _aptYen(e.cost) + (Number.isFinite(e.days) ? '・' + e.days + '日間' : '') + '<br>' + grade);
+}
+// 部屋の履歴(各画面の最下部。初期は閉じていて、開くと保存している記録をすべて新しい順に表示する)
+function _aptRoomHistoryHtml(r){
+  const items = [];
+  (Array.isArray(r && r.lv) ? r.lv : []).forEach(e => items.push({ td:e.td, html:_aptHistLeaveRow(e) }));
+  (Array.isArray(r && r.rh) ? r.rh : []).forEach(e => items.push({ td:e.done, html:_aptHistRepairRow(e) }));
+  items.sort((a, b) => b.td - a.td);
+  const n = items.length;
+  const body = n ? items.map(x => x.html).join('') : '<div style="font-size:12px;color:var(--muted);padding:6px 0">まだ記録がありません。これからの退去や工事が、ここに残ります。</div>';
+  return '<div class="apt-hist" style="margin-top:10px;border-top:1px dashed var(--border);padding-top:2px;text-align:left">' +
+    '<button type="button" class="apt-hist-btn" onclick="aptToggleHist(this)" style="border:none;background:none;color:var(--gr3);font-size:13px;font-weight:700;padding:8px 2px;cursor:pointer;min-height:40px;width:100%;text-align:left">🗂 この部屋の履歴' + (n ? '（' + n + '件）' : '') + ' ▾</button>' +
+    '<div class="apt-hist-body" style="display:none">' + body + '</div></div>';
+}
+function aptToggleHist(btn){
+  const box = btn.closest('.apt-hist'); if(!box) return;
+  const d = box.querySelector('.apt-hist-body'); if(!d) return;
+  const open = d.style.display === 'none';
+  d.style.display = open ? 'block' : 'none';
+  btn.textContent = btn.textContent.replace(/[▾▴]\s*$/, open ? '▴' : '▾');
+}
+// 前回の工事の完了日が、今回の退去(と入居日)より前で矛盾しないか。工事完了→入居→退去の順にならない記録は言及しない
+function _aptRepairBeforeStay(last, lv, rw){
+  if(Number.isFinite(rw && rw.leftDay) && last.done > rw.leftDay) return false;
+  if(lv && Number.isFinite(lv.stay) && last.done > lv.td - lv.stay) return false;   // 入居より後に完了した工事は「前回の工事」にできない
+  return true;
+}
+// 藤井さんの所見(出会い後の報告にだけ添える)。保持している事実だけで作り、原因や暮らしぶりは断定しない。傷み度の文と合わせて3文まで
+function _aptFujiiNote(r){
+  const rw = r.rw || {};
+  if(rw.init) return '';   // 104・106号室の初期報告は変えない
+  const g = roomGrade(r), wear = (rw.wear === 0 || rw.wear === 1 || rw.wear === 2) ? rw.wear : 1, sk = r.skip || 0;
+  let room = 3 - ((g === 2 && wear < 2) ? 2 : 1);   // 傷み度の文の数を引いた残り
+  const out = [];
+  const lv = (Array.isArray(r.lv) ? r.lv : []).slice().reverse().find(e => e && e.td === rw.leftDay);   // この修繕待ちの原因になった退去の記録(旧セーブにはない)
+  if(lv && room > 0){
+    const call = _aptEsc(_aptCallName(lv.name || '入居者')), stay = Number.isFinite(lv.stay) ? _aptSpanLabel(lv.stay) : null;
+    if(lv.kind === 'life') out.push(call + 'は' + (stay ? stay + 'お住まいで、' : '') + _aptEsc(lv.reason || 'ご事情') + '、退去されました。');
+    else if(lv.kind === 'unhappy') out.push(call + 'は' + (stay ? stay + 'お住まいでしたが、' : '、') + '退去の前は、あまりご満足いただけていなかったようです。');
+    else out.push(call + 'は' + (stay ? stay + 'お住まいで、' : '') + 'お申し出を受けての退去でした。');
+    room--;
+  }
+  if(room > 0){
+    const last = (Array.isArray(r.rh) && r.rh.length) ? r.rh[r.rh.length - 1] : null;
+    let pick = null;
+    if(sk >= 2) pick = [ '傷みを残す最低限の修繕が、' + sk + '回続いています。', '傷みが重なるほど次の費用も増えやすいので、標準以上で整えるか、費用と合わせて検討しましょう。' ];                    // skip: 傷みが残る最低限の修繕が続いた回数(それ以上の過去の内容は分からない)
+    else if(sk === 1) pick = [ '直近の修繕は、傷みを残す最低限の対応でした。', '続けるほど次の費用が増えやすいので、費用とのバランスを見て決めましょう。' ];
+    else if(g === 2 && wear === 2) pick = [ 'グレードアップ済みの状態を保つには、グレードアップ改装が必要です。', '標準の仕上げでは、グレードが「標準」に戻ります。' ];
+    else if(g === 0) pick = [ '現在のグレードは「古さが残る」状態です。', '標準以上で整えると、参考賃料が上がり、不具合も出にくくなります。' ];
+    else if(last && Number.isFinite(last.done) && _aptRepairBeforeStay(last, lv, rw)){
+      const d = _aptTd() - last.done, nm = APT_PLAN_NAME[last.plan];
+      pick = [ d < 30 ? '前回の工事（' + nm + '）から、まだ1か月たっていません。' : '前回の工事は' + _aptSpanLabel(d) + '前の' + nm + 'でした。' ];
+    }
+    if(pick){ out.push(pick[0]); room--; if(room > 0 && pick[1]) out.push(pick[1]); }
+  }
+  return out.join('');
+}
 // 管理会社の室内確認報告(1〜2文)。詳しい比較はプランのカードで行う
 function _aptReportBody(b, r){
   const rw = r.rw, g = roomGrade(r);
   let head;
   if(rw.init === '104') head = '清掃と軽微な補修が必要です。';
   else if(rw.init === '106') head = '給湯器・エアコンなど、設備の老朽化が進んでいます。';
+  else if(g === 2 && rw.wear === 2) head = '長期の使用で、傷みが大きくなっています。';   // グレード2でも傷みが重いときは「比較的良好」と言わない
   else head = ['傷みは軽く、清掃と軽い補修で済みそうです。', '通常の使用による傷みがあります。', '傷みや設備の古さが目立ちます。'][rw.wear == null ? 1 : rw.wear] + (g === 2 ? '以前の改装で、状態は比較的良好です。' : '');
-  return '<span style="font-size:11px;color:var(--muted)">📨 管理会社' + (fujiiMet() ? '・藤井' : '') + 'より</span><br>' + head;
+  const note = fujiiMet() ? _aptFujiiNote(r) : '';   // 出会い後だけ、保持している事実にもとづく所見を添える
+  return '<span style="font-size:11px;color:var(--muted)">📨 管理会社' + (fujiiMet() ? '・藤井' : '') + 'より</span><br>' + head + (note ? '<br>' + note : '');
 }
 // 原状回復プランの比較シート(管理会社の案件画面・部屋カードの発注画面で共通)。
 //   通常表示: 費用・施工期間・参考賃料(月額)・施工後の状態・住みやすさ・不具合リスク。詳細は「詳しく見る」で同じ画面内に開閉(AP不要・選択状態は維持)
@@ -1170,12 +1306,60 @@ const APT_GRADE_INFO = [
   { room:'内装・設備を一新します。',              pros:'参考賃料が高い／不具合が出にくい／入居者の満足度が高い', cons:'費用が高く、工期が長い' }
 ];
 let _aptSheetActs = [];
-function _aptPlanCardHtml(o, opts, i){
+// ── 内装イメージ(グレード別・3枚)。グレードの目安であり、入居者の家具や実際の室内の状況を表すものではない ──
+const APT_INTERIOR_IMG = ['assets/interior/room_grade0.webp', 'assets/interior/room_grade1.webp', 'assets/interior/room_grade2.webp'];   // 古さが残る / 標準 / グレードアップ済み
+const APT_INTERIOR_NOTE = '内装画像はグレードのイメージです。入居者の家具や、実際の室内の状況を表すものではありません。';
+function _aptInteriorImg(grade, style){
+  const g = (grade === 0 || grade === 1 || grade === 2) ? grade : 1;
+  return '<img src="' + APT_INTERIOR_IMG[g] + '" alt="内装イメージ：' + APT_GRADE_NAME[g] + '" width="1005" height="497" decoding="async" onerror="this.style.display=\'none\'" style="display:block;width:100%;height:auto;border-radius:8px;' + (style || '') + '">';
+}
+// 部屋の詳細画面用: 現在のグレードの内装イメージ
+function _aptRoomInteriorHtml(r){
+  const g = roomGrade(r);
+  return '<div style="position:relative;margin:0 0 4px">' + _aptInteriorImg(g, 'border:1px solid var(--border)') +
+    '<span style="position:absolute;left:6px;bottom:6px;font-size:11px;font-weight:700;padding:2px 8px;border-radius:99px;background:rgba(255,255,255,.93);color:var(--gr3)">現在の内装：' + APT_GRADE_NAME[g] + '</span></div>' +
+    '<div style="font-size:10.5px;line-height:1.5;color:var(--muted);text-align:center;margin:0 0 8px">' + APT_INTERIOR_NOTE + '</div>';
+}
+// プランごとの施工内容(目安)。費用に見合う範囲の内容で、すべての設備を交換するような言い方はしない。費用・日数・グレードなどの数値は変えず、文章だけ
+function _aptPlanWorks(o, r){
+  const rw = (r && r.rw) || {}, g = roomGrade(r), wear = (rw.wear === 0 || rw.wear === 1 || rw.wear === 2) ? rw.wear : 1, fixed = !!rw.fixed;
+  if(o.plan === 0){
+    return { intro:'居住に必要な範囲に絞って、費用を抑える内容です。', items:[
+      'ハウスクリーニング',
+      wear === 0 ? '壁や床の小さな傷・汚れの補修' : '壁や床の傷みのうち、入居に支障のある部分を優先して補修',
+      wear === 0 ? '鍵・給湯器・エアコンなどの動作確認と、簡単な調整' : '鍵・給湯器・エアコンなどの動作確認と、必要な範囲の修理',
+      '壁紙や設備の交換は、基本的に行いません' ] };
+  }
+  if(o.plan === 1){
+    if(fixed) return { intro:'傷みを直しつつ、費用を抑えた内容です。', items:[ 'ハウスクリーニング', '壁や床の傷みの補修', '水まわりの点検と、必要な部品の交換', '設備の動作確認と、必要な範囲の修理' ] };
+    const items = [
+      'ハウスクリーニング（キッチン・浴室・トイレなどの水まわりを含む）',
+      '壁紙や床の傷みを補修し、傷みの目立つ面は張り替え',
+      '水栓やパッキンなど、水まわりの部品を状態に応じて交換',
+      '給湯器・エアコン・鍵を点検し、必要なものは修理' ];
+    if(g === 0 && o.grade > g) items.push('古い設備のうち、不具合の出やすいものを中心に整えます');
+    return { intro:'傷みをしっかり直しつつ、費用とのバランスをとる内容です。', items };
+  }
+  return { intro:'費用と工期をかけて、内装と設備を大きく刷新する内容です。', items:[
+    '壁紙や床材を、広い範囲で張り替え',
+    'キッチン・浴室・トイレなどの水まわり設備は、傷みや古さの目立つものを中心に交換',
+    '給湯器・エアコンは、古いものは新しいものに入れ替え（状態によっては整備にとどめます）',
+    '照明や収納など、暮らしの細かい部分も見直し' ] };
+}
+function _aptPlanWorksHtml(o, r){
+  const w = _aptPlanWorks(o, r);
+  return '<div style="margin-bottom:6px"><strong>施工内容</strong><div style="margin:2px 0 3px;color:var(--muted)">' + w.intro + '</div>' +
+    w.items.map(t => '<div style="padding-left:1em;text-indent:-1em">・' + t + '</div>').join('') + '</div>';
+}
+function _aptPlanCardHtml(o, opts, i, r){
   const rk = [{n:3,t:'高め',c:'#b5532a'},{n:2,t:'ふつう',c:'var(--muted)'},{n:1,t:'低め',c:'var(--gr3)'}][o.grade];
   const star = '<span style="color:#d9a21b;letter-spacing:1px">' + '★'.repeat(o.grade + 1) + '<span style="color:var(--border)">' + '★'.repeat(2 - o.grade) + '</span></span>';
   const dots = '<span style="color:' + rk.c + ';letter-spacing:1px">' + '●'.repeat(rk.n) + '<span style="opacity:.25">' + '●'.repeat(3 - rk.n) + '</span></span> <strong style="color:' + rk.c + '">' + rk.t + '</strong>';
-  const big = (lbl, val, unit) => '<div style="flex:1.25;min-width:0;text-align:center;background:var(--bg2);border-radius:9px;padding:5px 2px"><div style="font-size:11px;color:var(--muted)">' + lbl + '</div><div style="font-size:17px;font-weight:700;color:var(--gr3);white-space:nowrap">' + val + (unit ? '<span style="font-size:11px;font-weight:400">' + unit + '</span>' : '') + '</div></div>';
-  const days = '<div style="flex:.8;min-width:0;text-align:center;background:var(--bg2);border-radius:9px;padding:5px 2px"><div style="font-size:11px;color:var(--muted)">施工</div><div style="font-size:15px;font-weight:700;white-space:nowrap">' + o.days + '日</div></div>';
+  // 上段: 支出(施工費用を大きく)＋施工期間 / 下段: 施工後の月々の収入(参考賃料・別の背景色)
+  const costBox = '<div style="flex:1;min-width:0;text-align:center;background:var(--bg2);border-radius:9px;padding:5px 2px"><div style="font-size:11px;color:var(--muted)">施工費用</div><div style="font-size:23px;line-height:1.25;font-weight:700;color:var(--text);white-space:nowrap">' + _aptYen(o.cost) + '</div></div>';
+  const days = '<div style="display:flex;justify-content:space-between;align-items:center;background:var(--bg2);border-radius:9px;padding:3px 10px"><span style="font-size:11px;color:var(--muted)">施工期間</span><strong style="font-size:15px;white-space:nowrap">' + o.days + '日</strong></div>';
+  const pic = '<div style="flex:0 0 52%;max-width:52%;position:relative">' + _aptInteriorImg(o.grade, 'border:1px solid var(--border)') + '<span style="position:absolute;left:4px;top:4px;font-size:10px;font-weight:700;padding:1px 6px;border-radius:99px;background:rgba(255,255,255,.93);color:var(--gr3)">施工後</span></div>';
+  const refRow = '<div style="margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:6px;background:#fff4da;border:1px solid #f0dda8;border-radius:9px;padding:6px 10px"><span style="font-size:12px;color:#7a5d12">施工後の参考賃料<span style="font-size:11px">（月額）</span></span><span style="font-size:17px;font-weight:700;color:var(--gr3);white-space:nowrap">' + _aptYen(o.ref) + '<span style="font-size:11px;font-weight:400">/月</span></span></div>';
   // 詳細(閉じた状態が初期)
   const gi = APT_GRADE_INFO[o.grade];
   const sgn = n => (n > 0 ? '+' : n < 0 ? '−' : '±') + Math.abs(n).toLocaleString() + '円';
@@ -1191,14 +1375,15 @@ function _aptPlanCardHtml(o, opts, i){
   const pros = (o.plan === 0 ? '費用・工期が小さい' + (gi.pros ? '／' : '') : '') + gi.pros;
   const cons = gi.cons + (o.tag === '次回の費用が増えやすい' ? '／次回の修繕費が増えやすい' : '');
   const detail = '<div class="apt-detail" onclick="event.stopPropagation()" style="display:none;margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);font-size:12px;line-height:1.6;color:var(--text)">' +
-    row('施工内容', o.desc) + row('設備・内装', gi.room) + (pros ? row('メリット', pros) : '') + row('デメリット', cons) +
+    '<div style="margin-bottom:8px"><strong>施工後の内装イメージ</strong>（' + APT_GRADE_NAME[o.grade] + '）' + _aptInteriorImg(o.grade, 'margin-top:4px;border:1px solid var(--border)') + '</div>' +
+    _aptPlanWorksHtml(o, r) + row('仕上がり', o.desc) + (pros ? row('メリット', pros) : '') + row('デメリット', cons) +
     (diffs ? '<div style="margin-bottom:5px"><strong>他プランとの差</strong>' + diffs + '</div>' : '') +
     (recov ? '<div style="font-size:11px;color:var(--muted)">※ 投資回収は、家賃差だけで計算した単純な試算です（満足度・空室期間・不具合の差は含みません）。</div>' : '') +
     '</div>';
   return '<div class="apt-plan" data-i="' + i + '" data-name="' + o.label + '" data-cost="' + _aptYen(o.cost) + '" onclick="aptPickPlan(this)" style="border:2px solid var(--border);border-radius:14px;padding:8px 10px 4px;margin-bottom:7px;background:#fff;cursor:pointer;text-align:left" data-more="1">' +
     '<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px"><span class="apt-radio" style="font-size:16px;color:var(--gr3)">○</span><span style="font-size:18px">' + APT_PLAN_ICON[o.plan] + '</span><strong style="font-size:15px;flex:1;min-width:0">' + o.label + '</strong>' +
     '<span style="font-size:11px;font-weight:700;padding:2px 8px;border-radius:99px;background:#eef4ea;color:var(--gr3);white-space:nowrap">' + APT_STATE_SHORT[o.grade] + '</span></div>' +
-    '<div style="display:flex;gap:6px">' + big('施工費用', _aptYen(o.cost)) + big('参考賃料', _aptYen(o.ref), '/月') + days + '</div>' +
+    '<div style="display:flex;gap:6px;align-items:center">' + pic + '<div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px">' + costBox + days + '</div></div>' + refRow +
     '<div style="display:flex;justify-content:space-between;gap:6px;font-size:12px;margin-top:6px"><span>住みやすさ ' + star + '</span><span>不具合リスク ' + dots + '</span></div>' +
     '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:3px"><span style="font-size:11px;font-weight:700;padding:2px 8px;border-radius:99px;background:' + (o.tagGood ? '#e7f3e4' : '#fbeee3') + ';color:' + (o.tagGood ? 'var(--gr3)' : '#b5532a') + '">' + (o.tagGood ? '✔ ' : '▲ ') + o.tag + '</span>' +
     '<button type="button" class="apt-more-btn" onclick="event.stopPropagation();aptToggleMore(this)" style="border:none;background:none;color:var(--gr3);font-size:12px;font-weight:700;padding:4px;cursor:pointer;white-space:nowrap;min-height:32px">詳しく見る ▾</button></div>' +
@@ -1212,7 +1397,8 @@ function aptRepairSheetHtml(b, r, opts, ctx){
     '<div class="modal-body" style="font-size:13px;line-height:1.6;margin-bottom:8px">' + _aptReportBody(b, r) + '</div>' +
     '<div style="display:flex;gap:6px;justify-content:center;flex-wrap:wrap;margin-bottom:10px">' + chip('🔒 発注まで募集不可') + chip('⚡ 発注は AP -10（共通）') + '</div>' +
     (ctx.apNote || '') +
-    opts.map((o, i) => _aptPlanCardHtml(o, opts, i)).join('') +
+    opts.map((o, i) => _aptPlanCardHtml(o, opts, i, r)).join('') +
+    '<div style="font-size:10.5px;line-height:1.5;color:var(--muted);text-align:center;margin:0 4px 8px">※ ' + APT_INTERIOR_NOTE + '</div>' +
     '<div style="position:sticky;bottom:-22px;background:#fff;padding:8px 0 22px;margin:0 -2px;box-shadow:0 -8px 8px -6px rgba(0,0,0,.08)">' +
     '<button type="button" class="choice-btn choice-btn-primary apt-confirm" onclick="aptConfirmPlan(this)" style="width:100%;padding:12px;text-align:center;opacity:.45"' + (ctx.blockedMsg ? ' data-blocked="1"' : '') + '><div class="choice-lbl apt-confirm-lbl">プランを選んでください</div></button>' +
     '<button type="button" class="choice-btn" onclick="' + ctx.holdAct + '" style="width:100%;padding:9px;text-align:center;margin-top:6px"><div class="choice-lbl" style="font-weight:600;font-size:14px">' + ctx.holdLabel + '</div></button>' +
@@ -1231,7 +1417,7 @@ function _aptRepairCaseSheet(ev, apBanner, apBlocked){
   const intro = fujiiMet() ? '' : _fujiiIntroHtml(b, r);   // 藤井さんと出会う前は、この報告の中で自己紹介する(ご縁登録は、実際に表示された時点)
   if(intro) _fujiiIntroPending = true;
   return '<div style="position:relative"><button onclick="dismissEventModal()" style="position:absolute;top:-4px;right:-4px;width:28px;height:28px;border-radius:50%;border:none;background:var(--bg2);color:var(--muted);font-size:16px;cursor:pointer;line-height:1;display:flex;align-items:center;justify-content:center">✕</button></div>' +
-    '<div class="modal-title" style="margin-top:0">' + ev.icon + ' ' + ev.title + '</div>' + intro + sheet;
+    '<div class="modal-title" style="margin-top:0">' + ev.icon + ' ' + ev.title + '</div>' + intro + sheet + _aptRoomHistoryHtml(r);
 }
 function aptToggleMore(btn){
   const box = btn.closest('[data-more]'); if(!box) return;
@@ -1501,7 +1687,9 @@ function aptDailyTick(){
     }
     if(r.tenant && r.tenant.cozyDay != null && !r.tenant.cozyDone && td >= r.tenant.cozyDay && roomGrade(r) === 2) _aptCozyEvent(b, bi, r, ri);
   }));
-  try { _aptUpgThanksTick(td); } catch(e){ console.error('[aptDailyTick] upgThanks:', e); }   // Phase3: 整備後の感謝 / 藤井さんの登場・提案
+  try { _aptExtTick(td); } catch(e){ console.error('[aptDailyTick] ext:', e); }   // Phase4C: 建物の改修の完了
+  try { _aptUpgThanksTick(td); } catch(e){ console.error('[aptDailyTick] upgThanks:', e); }
+  try { _aptExtThanksTick(td); } catch(e){ console.error('[aptDailyTick] extThanks:', e); }   // Phase3: 整備後の感謝 / 藤井さんの登場・提案
   try { _fujiiTick(td); } catch(e){ console.error('[aptDailyTick] fujii:', e); }
 }
 
@@ -1543,10 +1731,10 @@ function aptMaint(b){
 }
 function aptHasUpg(b, key){ return !!(b && b.upg && typeof b.upg === 'object' && b.upg[key] && typeof b.upg[key] === 'object'); }
 function aptUpgBaseBonus(b){
-  if(!b || !b.upg) return 0;
+  if(!b) return 0;
   let s = 0;
-  APT_UPG_ORDER.forEach(k => { if(aptHasUpg(b, k)) s += APT_UPG[k].baseBonus || 0; });
-  return Math.min(APT_UPG_BASE_CAP, s);
+  if(b.upg) APT_UPG_ORDER.forEach(k => { if(aptHasUpg(b, k)) s += APT_UPG[k].baseBonus || 0; });
+  return Math.min(APT_EXT_BASE_CAP, Math.min(APT_UPG_BASE_CAP, s) + aptExtBase(b));   // 整備(花壇)は従来どおり上限+0.02。建物の改修を加えた合計の上限は+0.06
 }
 function aptUpgOffered(key){ return Number.isFinite(_fujiiP()[key + 'Offered']); }
 function _fujiiNormalize(){
@@ -1662,7 +1850,7 @@ function _fujiiTick(td){
   let key = null, overdue = false;
   if(P.ledOffered == null && day >= 32){ key = 'led'; overdue = day > 60; }
   else if(P.ledOffered != null && P.plantOffered == null && day >= 50 && td - P.ledOffered >= 14){ key = 'plant'; overdue = day > 75; }
-  if(!key) return;
+  if(!key){ _fujiiExtOfferTick(td, day); return; }   // 照明・花壇の提案が出尽くしたら、建物の改修の提案へ
   if(!overdue && G.cases.some(c => c && !c.resolved && c.character)) return;   // 他のご縁案件が進行中なら先送り(目安を過ぎたら待たない)
   const bi = _fujiiTargetBi();
   if(bi < 0) return;
@@ -1723,8 +1911,8 @@ function _aptRefreshLightCases(bi){   // 整備の購入時、その建物宛て
 }
 function _aptLightWeight(id){   // 週次の案件選択の重み: 建物ごとの係数の平均(整備済みは係数、未整備は1)
   const f = APT_LIGHT_FACTOR[id];
-  if(!f || !G.buildings || !G.buildings.length) return 1;
-  let s = 0; G.buildings.forEach(b => { s += aptHasUpg(b, 'led') ? f : 1; });
+  if(!G.buildings || !G.buildings.length) return 1;
+  let s = 0; G.buildings.forEach(b => { s += (f && aptHasUpg(b, 'led') ? f : 1) * _aptExtCaseFactor(b, id); });   // 防犯設備を伴う共用入口の改修を済ませた建物は、不審者・防犯カメラ要望の案件が選ばれにくい
   return s / G.buildings.length;
 }
 function _aptBindFacility(entry){   // 案件の生成時に対象の建物を固定する。選ぶ確率は建物ごとの係数に比例(重みの平均と合わせて、抑制は二重にならない)
@@ -1891,6 +2079,371 @@ function aptUpgConfirm(btn){
   const sh = btn.closest('.apt-upg'); if(!sh || !sh.dataset.sel) return;
   if(btn.dataset.blocked){ notify('いまは整備できません（資金かAPが足りません）', 'warn'); return; }
   if(aptBuyUpgrade(+sh.dataset.bi, sh.dataset.sel)) closeActionModal();
+}
+
+// ═══════════ Phase 4C: 建物の改修(外観) ═══════════
+// 保存: b.ext = { <key>: { st:'work'|'done', od 発注日, ed 完了予定日, done 完了日, color(外壁のみ), fx 一度きりの満足度加算済み, rep 完了報告済み, thanks:'pending'|'done', thanksDay } }
+// 室内グレード(r.grade)・建物の整備(b.upg)とは別に持つ。旧セーブには b.ext が無く「改修なし」。効果は完成状態(st:'done')から毎回計算し、保存値への加算はしない
+// (一度きりの満足度加算だけ、完了時に fx で一度に限る)。工事は同時に1件まで。工事中も家賃・店舗の営業は止めない。
+const APT_EXT_ORDER = ['sign', 'mail', 'rail', 'entry', 'paint'];
+const APT_PAINT = {
+  terracotta:{ name:'テラコッタ', wall:['#f3d5b5','#ebc7a0'], band:['#b5683f','#7a3f25'] },
+  ivory:     { name:'アイボリー', wall:['#fbf5e6','#e8e0cd'], band:['#b4a58a','#7c6f58'] },
+  sage:      { name:'セージグリーン', wall:['#d9e6cc','#cddcbd'], band:['#6e8a5a','#47603a'] }
+};
+const APT_RAIL_COLOR = ['#3f7f68', '#7dbba2'];
+const APT_EXT_BASE_CAP = 0.06;      // 申込の基本確率への加算の合計上限(建物の整備+建物の改修)。花壇だけなら従来どおり+0.02
+const APT_EXT_RESERVE = 500000;     // 藤井さんが提案する条件: 発注後の現金がこの額以上(プレイヤー自身の発注にはこの条件はない)
+const APT_EXT_SPACING = 21;         // 提案の間隔(日)
+const APT_EXT = {
+  sign:  { key:'sign', icon:'🪧', name:'建物看板の交換', cost:80000, ap:15, days:3, sat:0, init:0, base:0.01, ease:0,
+           chips:['🏠 申込がわずかに届きやすい'],
+           detail:['入口の上の看板を、住宅らしい表札型の看板に交換します。', '建物の右側の壁に、縦長の袖看板も取り付けます。', '物件名がわかりやすくなり、初めて訪れる方にも安心感を与えます。'],
+           thanksIcon:'🪧', thanksTitle:'新しい看板について、声が届きました',
+           doneLine:'「看板の交換、終わりましたよ。住宅らしい、落ち着いた看板になりました。通りからも、見つけやすくなると思います」' },
+  mail:  { key:'mail', icon:'📮', name:'集合ポストの交換', cost:100000, ap:10, days:1, sat:2, init:2, base:0, ease:0,
+           chips:['😊 満足度UP', '📦 新しい入居者も安心'],
+           detail:['古い郵便受けを、世帯数分の集合ポストに交換します。', '差し込み口と番号札が新しくなり、郵便物の取り違えを防ぎます。', '住んでいる方の、郵便や荷物の受け取りが楽になります。'],
+           thanksIcon:'📮', thanksTitle:'新しいポストについて、声が届きました',
+           doneLine:'「集合ポストの交換、終わりました。郵便物が整理しやすくなって、住んでいる方も助かると思いますよ」' },
+  rail:  { key:'rail', icon:'🌿', name:'ベランダ手すりの塗装', cost:150000, ap:15, days:5, sat:2, init:0, base:0, ease:0.1,
+           chips:['😊 満足度UP', '🌿 ベランダが安心'],
+           detail:['ベランダの手すり全体の傷みや錆を整えて、塗り直します。', '形はそのままで、色を新しくします。', '見た目が整い、安心してベランダを使えます。'],
+           thanksIcon:'🌿', thanksTitle:'ベランダの手すりについて、声が届きました',
+           doneLine:'「ベランダの手すりの塗装、終わりました。深い緑で、建物全体が引き締まりましたね」' },
+  entry: { key:'entry', icon:'🚪', name:'共用入口の改修', cost:500000, ap:25, days:7, sat:3, init:0, base:0.01, ease:0, caseW:{ common_suspicious:0.5, security_camera:0.5 },
+           chips:['😊 満足度UP', '🔒 防犯性UP', '🏠 申込がわずかに届きやすい'],
+           detail:['入口の扉を、ガラスの両開きの新しい扉に交換します。', '電子錠(暗証番号式)と、人感センサー付きの照明を設置します。', '庇・床・壁のタイルも新しくし、出入りしやすい入口にします。'],
+           thanksIcon:'🚪', thanksTitle:'新しい入口について、声が届きました',
+           doneLine:'「共用入口の改修、無事に終わりました。扉に電子錠とセンサー照明も付けましたから、夜も安心ですよ」' },
+  paint: { key:'paint', icon:'🎨', name:'外壁塗装', cost:1500000, ap:30, days:21, sat:3, init:0, base:0.02, ease:0.3,
+           chips:['😊 満足度UP', '🏢 満足度が下がりにくい', '🏠 申込が届きやすい'],
+           detail:['外壁と、各階の境の横帯を塗り替えます。色は3色から選べます。', 'ひび割れの補修と、必要なシーリングの補修も一緒に行います。', '足場と養生シートを使うため、工事に日数がかかります。'],
+           thanksIcon:'🎨', thanksTitle:'建物の外壁について、声が届きました',
+           doneLine:'「外壁の塗り替え、無事に終わりました。足場も外れて、ずいぶん明るい建物になりましたよ。ひび割れやシーリングの補修も、一緒に済ませてあります」' }
+};
+function aptExtHas(b, key){ const e = b && b.ext && typeof b.ext === 'object' ? b.ext[key] : null; return !!(e && typeof e === 'object' && e.st === 'done'); }
+function aptExtWorking(b){
+  if(!b || !b.ext || typeof b.ext !== 'object') return null;
+  for(const k of APT_EXT_ORDER){ const e = b.ext[k]; if(e && typeof e === 'object' && e.st === 'work') return k; }
+  return null;
+}
+function aptExtDoneCount(b){ return APT_EXT_ORDER.filter(k => aptExtHas(b, k)).length; }
+function _aptExtSum(b, f){ let s = 0; APT_EXT_ORDER.forEach(k => { if(aptExtHas(b, k)) s += APT_EXT[k][f] || 0; }); return s; }
+function aptExtBase(b){ return _aptExtSum(b, 'base'); }
+function aptExtEase(b){ return _aptExtSum(b, 'ease'); }
+function aptExtInit(b){ return _aptExtSum(b, 'init'); }
+function _aptExtCaseFactor(b, id){   // 完成した改修が、その案件の起きやすさに掛ける係数(実際に防犯設備を伴う入口の改修だけ)
+  let f = 1;
+  APT_EXT_ORDER.forEach(k => { if(aptExtHas(b, k)){ const w = APT_EXT[k].caseW; if(w && w[id]) f *= w[id]; } });
+  return f;
+}
+// 月次の満足度の低下分(0以上)。LED照明と改修の緩和を合算しても0で止める=緩和が重なっても、低下分が負になって満足度が自動で上がることはない
+function aptMonthlyDecay(b, r){
+  return Math.max(0, [1.0, 0.5, 0.2][roomGrade(r)] - (aptHasUpg(b, 'led') ? APT_UPG.led.decayEase : 0) - aptExtEase(b));
+}
+function _aptExtBuildingOf(r){ return (G.buildings || []).find(bb => bb && bb.rooms && bb.rooms.includes(r)) || null; }
+function _aptExtBlock(b, key){   // プレイヤー自身の発注条件(提案の条件とは別)。null=発注できる
+  const d = APT_EXT[key];
+  if(aptExtHas(b, key)) return { code:'done', text:'完成しています' };
+  if(aptExtWorking(b)) return { code:'busy', text:'工事中は、ほかの改修を発注できません' };
+  if(G.money < d.cost) return { code:'money', text:'資金が足りません（あと' + _aptYen(d.cost - G.money) + '）' };
+  if(G.ap < d.ap) return { code:'ap', text:'APが足りません（あと' + (d.ap - G.ap) + '）' };
+  return null;
+}
+function _aptExtNormalize(){
+  try {
+    (G.buildings || []).forEach(b => {
+      if(!b || b.ext === undefined) return;
+      if(!b.ext || typeof b.ext !== 'object' || Array.isArray(b.ext)){ delete b.ext; return; }
+      Object.keys(b.ext).forEach(k => {
+        const e = b.ext[k];
+        if(!APT_EXT[k] || !e || typeof e !== 'object' || (e.st !== 'work' && e.st !== 'done') || !Number.isFinite(e.od)){ delete b.ext[k]; return; }
+        if(!Number.isFinite(e.ed) || e.ed < e.od) e.ed = e.od + APT_EXT[k].days;
+        if(e.st === 'done'){
+          if(!Number.isFinite(e.done)) e.done = e.ed;
+          e.fx = 1; e.rep = 1;   // 完了済みの記録は、一度きりの加算・完了報告を二度としない
+        }
+        if(k === 'paint' && !APT_PAINT[e.color]) e.color = 'terracotta';
+        if(k !== 'paint') delete e.color;
+        if(e.thanks !== 'pending' && e.thanks !== 'done') e.thanks = e.st === 'done' ? 'done' : 'pending';
+        if(e.st === 'done' && !Number.isFinite(e.thanksDay)) e.thanksDay = e.done + 5;
+      });
+      if(!Object.keys(b.ext).length) delete b.ext;
+    });
+    const P = _fujiiP();
+    if(!P.extOffered || typeof P.extOffered !== 'object' || Array.isArray(P.extOffered)) P.extOffered = {};
+    Object.keys(P.extOffered).forEach(k => { if(!APT_EXT[k] || !Number.isFinite(P.extOffered[k])) delete P.extOffered[k]; });
+    if(!Number.isFinite(P.extLastTd)) P.extLastTd = null;
+  } catch(e){ console.error('[_aptExtNormalize]', e); }
+}
+
+// ── 発注 → 工事 → 完了 ──
+function aptOrderExt(bi, key, color){
+  if(_aptUpgBusy) return false;
+  const b = (G.buildings || [])[bi], d = APT_EXT[key];
+  if(!G.started || !b || !d || !_isStoreAptBuilding(b)) return false;
+  const blk = _aptExtBlock(b, key);
+  if(blk){ notify(blk.code === 'busy' ? '工事中は、ほかの改修を発注できません' : blk.code === 'done' ? 'この改修は完成しています' : blk.text, 'warn'); return false; }
+  if(key === 'paint' && !APT_PAINT[color]){ notify('外壁の色を選んでください', 'warn'); return false; }
+  _aptUpgBusy = true;
+  try {
+    const bfMoney = G.money, bfAp = G.ap;
+    if(!useAP(d.ap, '建物の改修')) return false;
+    G.money -= d.cost;
+    const td = _aptTd();
+    if(!b.ext || typeof b.ext !== 'object' || Array.isArray(b.ext)) b.ext = {};
+    b.ext[key] = { st:'work', od:td, ed:td + d.days, thanks:'pending' };
+    if(key === 'paint') b.ext[key].color = color;
+    const P = _fujiiP(); if(!P.extOffered || typeof P.extOffered !== 'object') P.extOffered = {};
+    if(!Number.isFinite(P.extOffered[key])) P.extOffered[key] = td;   // 自分で先に発注した改修は、あとから提案しない
+    const nm = d.name + (key === 'paint' ? '（' + APT_PAINT[color].name + '）' : '');
+    addStory(b.name + 'の' + nm + 'を発注した。工事は' + d.days + '日ほどかかる。', 'normal');
+    addNews(d.icon + ' ' + b.name + '：' + nm + 'を発注しました（' + d.days + '日間）');
+    addHistory(d.icon, b.name + ' ' + nm + ' 発注');
+    showActionResultFeedback({ title:b.name + '「' + nm + '」を発注しました', changes:[
+      { label:'現金', type:'money', before:bfMoney, after:G.money },
+      { label:'AP', type:'ap', before:bfAp, after:G.ap } ],
+      timing:'工事は' + d.days + '日ほどかかります。工事中も家賃収入と店舗の営業は続きます。' });
+    updateHeader(); renderTab();
+    try { saveGame(); } catch(_e){}
+    return true;
+  } finally { _aptUpgBusy = false; }
+}
+function _aptExtFinish(b, bi, key, td){
+  const d = APT_EXT[key], e = b.ext[key];
+  if(!e || e.st !== 'work') return false;
+  e.st = 'done'; e.done = td;
+  e.thanks = 'pending'; e.thanksDay = td + 5 + Math.floor(Math.random() * 17);
+  let n = 0;
+  if(!e.fx){   // 完了時の満足度加算は一度だけ(入居中の部屋)
+    e.fx = 1;
+    if(d.sat) (b.rooms || []).forEach(r => { if(r && r.tenant){ r.satisfaction = Math.min(100, safeNumber(r.satisfaction, 70) + d.sat); n++; } });
+  }
+  const nm = d.name + (key === 'paint' && APT_PAINT[e.color] ? '（' + APT_PAINT[e.color].name + '）' : '');
+  addNews(d.icon + ' ' + b.name + '：' + nm + 'が完了しました');
+  addStory(b.name + 'の' + nm + 'が終わった。', 'normal');
+  addHistory(d.icon, b.name + ' ' + nm + ' 完了');
+  notify(d.icon + ' ' + nm + 'が完了しました', 'gold');
+  if(!e.rep){   // 完了報告は一度だけ(案件IDと保存フラグの両方で重複を防ぐ)
+    e.rep = 1;
+    const met = fujiiMet(), id = 'aptext_done_' + bi + '_' + key;
+    if(!G.cases.some(c => c && c.id === id)){
+      addCase({ id, repeatable:false, domain:'landlord', sender: met ? '管理会社（藤井）' : '管理会社', icon:d.icon, apCost:0, expireDays:30, category:'mgmt', _noPend:true,
+        title:(G.buildings.length > 1 ? b.name + ' ' : '') + d.name + 'が完了しました',
+        body:(met ? '管理会社の藤井さんから、完了の連絡が届きました。' : '管理会社から、完了の連絡が届きました。') + '<br><br>' + d.doneLine,
+        choices:[{ label:'「ありがとうございます」と伝える', cost:0, noAP:true, effects:{}, label2:'工事の完了を確認', storyTag:'' }] });
+    }
+  }
+  return true;
+}
+function _aptExtTick(td){   // 日次: 工事の完了(保存して再開しても、完了日を過ぎていれば次の日次処理で一度だけ完了する)
+  (G.buildings || []).forEach((b, bi) => {
+    if(!b || !b.ext || typeof b.ext !== 'object') return;
+    APT_EXT_ORDER.forEach(k => { const e = b.ext[k]; if(e && e.st === 'work' && td >= e.ed) _aptExtFinish(b, bi, k, td); });
+  });
+}
+
+// ── 外観の状態(描画用) ──
+function _aptExtView(b, pv){
+  const v = { paint:null, mail:false, sign:false, entry:false, rail:false, work:null };
+  APT_EXT_ORDER.forEach(k => { if(aptExtHas(b, k)) v[k] = k === 'paint' ? (APT_PAINT[b.ext.paint.color] ? b.ext.paint.color : 'terracotta') : true; });
+  const w = aptExtWorking(b); if(w) v.work = w;
+  if(pv){   // 発注前の完成イメージ: 現在の状態に、選んだ改修が完成した姿を重ねる(工事中の表示は出さない)
+    (pv.done || []).forEach(k => { v[k] = k === 'paint' ? (APT_PAINT[pv.color] ? pv.color : 'terracotta') : true; });
+    v.work = null;
+  }
+  return v;
+}
+
+// ── 画面: 建物の改修カード ──
+function _aptExtRowHtml(it, o){
+  const done = o.state === 'done';
+  let badge;
+  if(done) badge = '<span style="font-size:12px;font-weight:700;padding:3px 9px;border-radius:99px;background:#d6ebd0;color:var(--gr3);white-space:nowrap">✓ 完成</span>';
+  else if(o.state === 'busy') badge = '<span style="font-size:11px;font-weight:700;padding:3px 8px;border-radius:99px;background:#eef0ee;color:#7a867a;white-space:nowrap">工事中は不可</span>';
+  else if(o.state === 'short') badge = '<span style="font-size:11px;font-weight:700;padding:3px 8px;border-radius:99px;background:#eef0ee;color:#7a867a;white-space:nowrap">資金 あと' + _aptYen(o.lack) + '</span>';
+  else badge = '<span style="font-size:12px;color:var(--gr3);font-weight:700;white-space:nowrap">見る ›</span>';
+  const sub = done ? (o.when || '完成しました') : _aptYen(it.cost) + '・AP' + it.ap + '・工期' + it.days + '日';
+  return '<div class="apt-ext-row" data-key="' + it.key + '"' + (done ? '' : ' onclick="openAptExtModal(' + o.bi + ',\'' + it.key + '\')"') + ' style="display:flex;align-items:center;gap:10px;min-height:64px;padding:8px 10px;margin-bottom:8px;border:' + (done ? '2px solid var(--gr3)' : '2px dashed #bfcdbf') + ';border-radius:14px;background:' + (done ? '#e9f4e4' : (o.state === 'busy' || o.state === 'short') ? '#fafbfa' : '#fff') + ';' + (o.state === 'busy' ? 'opacity:.7;' : '') + (done ? '' : 'cursor:pointer;') + '">' +
+    '<div style="flex:0 0 44px;height:44px;border-radius:10px;background:' + (done ? '#d6ebd0' : '#f4f1e8') + ';font-size:24px;line-height:44px;text-align:center">' + it.icon + '</div>' +
+    '<div style="flex:1;min-width:0"><div style="font-size:15px;font-weight:700;line-height:1.3">' + it.name + (o.tag ? '<span style="font-size:12px;font-weight:700;color:var(--gr3);margin-left:6px">' + o.tag + '</span>' : '') + '</div>' +
+    '<div style="font-size:12px;color:var(--muted);margin-top:2px">' + sub + '</div></div>' + badge + '</div>';
+}
+function _renderAptExtCard(bi, b){
+  if(!b || !_isStoreAptBuilding(b) || !G.initialSetupCompleted || !G.tut || G.tut.phase !== 'done') return '';
+  const td = _aptTd(), wk = aptExtWorking(b), done = aptExtDoneCount(b);
+  let head = '';
+  if(wk){
+    const e = b.ext[wk], d = APT_EXT[wk], left = Math.max(0, e.ed - td), total = Math.max(1, e.ed - e.od), pr = Math.max(0, Math.min(100, Math.round((td - e.od) / total * 100)));
+    const nm = d.name + (wk === 'paint' && APT_PAINT[e.color] ? '（' + APT_PAINT[e.color].name + '）' : '');
+    head = '<div class="apt-ext-work" style="border:2px solid #e5b84a;background:#fff8e6;border-radius:14px;padding:10px 12px;margin-bottom:10px"><div style="display:flex;align-items:center;gap:8px"><div style="font-size:26px">' + d.icon + '</div><div style="flex:1;min-width:0"><div style="font-size:15px;font-weight:700">' + nm + ' 工事中</div><div style="font-size:12px;color:#8a5a00;margin-top:2px">' + (left > 0 ? '残り' + left + '日・' : '') + _aptDateLabel(e.ed) + 'ごろ完了予定</div></div></div>' +
+      '<div style="height:10px;border-radius:99px;background:#f0e2b8;margin-top:10px;overflow:hidden"><div style="width:' + pr + '%;height:100%;background:#e5b84a"></div></div><div style="display:flex;justify-content:space-between;gap:8px;font-size:11px;color:#8a5a00;margin-top:3px"><span>' + Math.min(total, Math.max(0, td - e.od)) + '日 / ' + total + '日</span><span>家賃収入・店舗の営業は通常どおり</span></div></div>';
+  }
+  const rows = APT_EXT_ORDER.map(k => {
+    const it = APT_EXT[k], e = b.ext && b.ext[k];
+    if(aptExtHas(b, k)) return _aptExtRowHtml(it, { bi, state:'done', when:_aptYearDate(e.done) + 'ごろ完成', tag: k === 'paint' && APT_PAINT[e.color] ? APT_PAINT[e.color].name : '' });
+    if(wk) return k === wk ? '' : _aptExtRowHtml(it, { bi, state:'busy' });
+    if(G.money < it.cost) return _aptExtRowHtml(it, { bi, state:'short', lack:it.cost - G.money });
+    return _aptExtRowHtml(it, { bi, state:'idle' });
+  }).join('');
+  return '<div class="card" id="apt-ext-card"><div class="card-ttl" style="display:flex;align-items:center;gap:6px">🏗 建物の改修<span style="font-size:11px;font-weight:400;color:var(--muted);flex:1">大きな工事</span><span style="font-size:12px;font-weight:700;color:var(--gr3)">' + done + '/' + APT_EXT_ORDER.length + '</span></div>' +
+    '<div style="font-size:12px;color:var(--muted);line-height:1.6;margin:-2px 0 8px">工事は同時に1件まで。工事中も家賃収入と店舗の営業は続きます。</div>' + head + rows + '</div>';
+}
+// ── 画面: 改修の内容(外壁は色の選択つき)と発注確認 ──
+function _aptExtPill(t, strong){ return '<span style="font-size:12px;font-weight:700;padding:3px 9px;border-radius:99px;white-space:nowrap;' + (strong ? 'background:#fff3d6;color:#8a5a00' : 'background:#e7f3e4;color:var(--gr3)') + '">' + t + '</span>'; }
+function _aptExtPreviewHtml(b, key, color){ return '<div class="apt-ext-prev" style="border-radius:12px;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.12)">' + _renderAptFacade3F(b, { done:[key], color }) + '</div>'; }
+function openAptExtModal(bi, key, color){
+  const b = (G.buildings || [])[bi], d = APT_EXT[key];
+  if(!b || !d || !_isStoreAptBuilding(b)) return;
+  if(key === 'paint' && !APT_PAINT[color]) color = 'terracotta';
+  const blk = _aptExtBlock(b, key);
+  const sw = k => { const on = k === color, pp = APT_PAINT[k]; return '<button type="button" class="apt-ext-sw" data-color="' + k + '" onclick="aptExtColor(this)" style="flex:1;min-width:0;text-align:center;border:' + (on ? '3px solid var(--gr3)' : '2px dashed #bfcdbf') + ';background:' + (on ? '#e9f4e4' : '#fff') + ';border-radius:14px;padding:8px 4px;font-family:inherit;cursor:pointer"><div style="height:34px;border-radius:8px;overflow:hidden;border:1px solid rgba(0,0,0,.12);margin:0 4px"><div style="height:22px;background:' + pp.wall[0] + '"></div><div style="height:12px;background:' + pp.band[0] + '"></div></div><div style="font-size:13px;font-weight:700;margin-top:6px;color:var(--text)">' + pp.name + '</div><div class="apt-ext-sel" style="margin-top:2px;font-size:11px;font-weight:700;color:' + (on ? 'var(--gr3)' : 'transparent') + '">選択中</div></button>'; };
+  const btnLbl = blk ? blk.text : (key === 'paint' ? '「' + APT_PAINT[color].name + '」で発注内容を確認する' : '発注内容を確認する');
+  showActionModal('<div class="modal-title" style="margin-bottom:6px">' + d.icon + ' ' + d.name + '</div>' +
+    '<div style="text-align:center;margin-bottom:10px"><span style="display:inline-block;font-size:12px;font-weight:700;padding:3px 10px;border-radius:99px;background:var(--bg2)">対象：' + b.name + '</span></div>' +
+    '<div class="apt-sheet apt-ext" data-bi="' + bi + '" data-key="' + key + '" data-color="' + (color || '') + '">' +
+    (key === 'paint' ? '<div style="font-size:13px;font-weight:700;margin:4px 0 6px">① 色を選ぶ</div><div style="display:flex;gap:8px;margin-bottom:10px">' + ['terracotta', 'ivory', 'sage'].map(sw).join('') + '</div><div style="font-size:13px;font-weight:700;margin:4px 0 6px">② 完成イメージ</div>' : '<div style="font-size:13px;font-weight:700;margin:4px 0 6px">完成イメージ</div>') +
+    '<div class="apt-ext-prevwrap">' + _aptExtPreviewHtml(b, key, color) + '</div>' +
+    '<div style="font-size:11px;color:var(--muted);line-height:1.6;margin:5px 0 10px">いまの外観（LED照明・花壇・ほかの改修）を反映しています。' + (key === 'paint' ? '色によって、費用や効果は変わりません。' : '') + '</div>' +
+    '<div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:6px">' + _aptExtPill(_aptYen(d.cost), true) + _aptExtPill('AP ' + d.ap, true) + _aptExtPill('工期 ' + d.days + '日', true) + _aptExtPill('維持費なし') + '</div>' +
+    '<div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:4px">' + d.chips.map(c => _aptExtPill(c)).join('') + '</div>' +
+    '<div data-more="1"><div style="text-align:right"><button type="button" class="apt-more-btn" onclick="aptToggleMore(this)" style="border:none;background:none;color:var(--gr3);font-size:13px;font-weight:700;padding:4px 2px;cursor:pointer;white-space:nowrap;min-height:40px">詳しく見る ▾</button></div>' +
+    '<div class="apt-detail" style="display:none;padding:8px 0 8px;border-top:1px dashed var(--border);font-size:12px;line-height:1.7;margin-bottom:8px">' + d.detail.map(t => '<div>・' + t + '</div>').join('') + '<div style="margin-top:4px;color:var(--muted)">工事中も家賃収入と店舗の営業は続きます。' + (key === 'paint' ? '発注後は、色の変更や取り消しはできません。' : '発注後は、取り消しできません。') + '</div></div></div>' +
+    '<button type="button" class="choice-btn choice-btn-primary apt-ext-go" onclick="aptExtToConfirm(this)" style="width:100%;padding:12px;text-align:center;' + (blk ? 'opacity:.45' : '') + '"' + (blk ? ' data-blocked="1"' : '') + '><div class="choice-lbl apt-ext-go-lbl" style="font-weight:700">' + btnLbl + '</div></button>' +
+    '<button type="button" class="btn btn-bg" style="width:100%;margin-top:8px" onclick="closeActionModal()">閉じる</button></div>');
+}
+function aptExtColor(btn){
+  const sh = btn.closest('.apt-ext'); if(!sh) return;
+  const k = btn.dataset.color; if(!APT_PAINT[k]) return;
+  sh.dataset.color = k;
+  sh.querySelectorAll('.apt-ext-sw').forEach(c => {
+    const on = c === btn;
+    c.style.border = on ? '3px solid var(--gr3)' : '2px dashed #bfcdbf'; c.style.background = on ? '#e9f4e4' : '#fff';
+    const s = c.querySelector('.apt-ext-sel'); if(s) s.style.color = on ? 'var(--gr3)' : 'transparent';
+  });
+  const b = (G.buildings || [])[+sh.dataset.bi], w = sh.querySelector('.apt-ext-prevwrap');
+  if(b && w) w.innerHTML = _aptExtPreviewHtml(b, sh.dataset.key, k);
+  const go = sh.querySelector('.apt-ext-go');
+  if(go && !go.dataset.blocked){ const l = go.querySelector('.apt-ext-go-lbl'); if(l) l.textContent = '「' + APT_PAINT[k].name + '」で発注内容を確認する'; }
+}
+function aptExtToConfirm(btn){
+  const sh = btn.closest('.apt-ext'); if(!sh) return;
+  if(btn.dataset.blocked){ const b0 = (G.buildings || [])[+sh.dataset.bi], bl = b0 && _aptExtBlock(b0, sh.dataset.key); notify(bl ? bl.text : 'いまは発注できません', 'warn'); return; }
+  openAptExtConfirm(+sh.dataset.bi, sh.dataset.key, sh.dataset.color);
+}
+function openAptExtConfirm(bi, key, color){
+  const b = (G.buildings || [])[bi], d = APT_EXT[key];
+  if(!b || !d) return;
+  const blk = _aptExtBlock(b, key);
+  if(key === 'paint' && !APT_PAINT[color]) color = 'terracotta';
+  const td = _aptTd(), ed = td + d.days, after = G.money - d.cost, warn = !blk && after < APT_EXT_RESERVE;
+  const rows = [['費用', _aptYen(d.cost)], ['AP', d.ap + '（' + G.ap + ' → ' + Math.max(0, G.ap - d.ap) + '）'], ['現金', _aptYen(G.money) + ' → <strong style="color:' + (warn ? '#b4540a' : 'inherit') + '">' + _aptYen(after) + '</strong>'], ['完了予定', _aptDateLabel(td) + ' → ' + _aptDateLabel(ed) + 'ごろ']];
+  showActionModal('<div class="modal-title" style="margin-bottom:8px">' + d.name + 'を発注しますか？</div>' +
+    '<div style="display:flex;gap:10px;align-items:center;margin-bottom:10px"><div class="apt-mini" style="flex:0 0 190px;border-radius:10px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.15)">' + _renderAptFacade3F(b, { done:[key], color }) + '</div><div style="font-size:13px;line-height:1.6"><strong>' + b.name + '</strong>' + (key === 'paint' ? '<br>色：' + APT_PAINT[color].name : '') + '<br>工期：' + d.days + '日間</div></div>' +
+    '<div style="border:1px solid var(--border);border-radius:12px;overflow:hidden;font-size:14px;margin-bottom:8px">' + rows.map((r, i) => '<div style="display:flex;justify-content:space-between;gap:8px;padding:9px 12px;' + (i ? 'border-top:1px solid var(--border)' : '') + '"><span style="color:var(--muted)">' + r[0] + '</span><span>' + r[1] + '</span></div>').join('') + '</div>' +
+    (warn ? '<div style="background:#fff3d6;color:#8a5a00;border-radius:10px;padding:8px 10px;font-size:12px;line-height:1.6;margin-bottom:8px">⚠ 発注後の現金が ' + _aptYen(APT_EXT_RESERVE) + ' を下回ります。毎月の支払い（家賃・給与・維持費）に余裕があるか、確認してから発注してください。</div>' : '') +
+    '<ul style="font-size:12px;line-height:1.7;color:var(--text);padding-left:18px;margin:0 0 10px"><li>工事中も、家賃収入と店舗の営業は続きます。</li><li>工事中は、ほかの建物の改修を発注できません。</li><li>発注後は、' + (key === 'paint' ? '色の変更・' : '') + '取り消しはできません。</li></ul>' +
+    (blk ? '<button type="button" class="choice-btn" style="width:100%;padding:12px;text-align:center;opacity:.45"><div class="choice-lbl" style="font-weight:700">' + blk.text + '</div></button>'
+         : '<button type="button" class="choice-btn choice-btn-primary" onclick="aptExtOrderGo(' + bi + ',\'' + key + '\',\'' + (color || '') + '\')" style="width:100%;padding:12px;text-align:center"><div class="choice-lbl" style="font-weight:700">発注する<div style="font-size:12px;font-weight:400;margin-top:2px">' + _aptYen(d.cost) + '・AP -' + d.ap + '</div></div></button>') +
+    '<button type="button" class="btn btn-bg" style="width:100%;margin-top:8px" onclick="openAptExtModal(' + bi + ',\'' + key + '\',\'' + (color || '') + '\')">戻る</button>');
+}
+function aptExtOrderGo(bi, key, color){
+  if(aptOrderExt(bi, key, color)) closeActionModal();
+}
+
+// ── 藤井さんの提案(提案の条件。プレイヤー自身の発注には、この条件は関係しない) ──
+const APT_EXT_OFFER = {
+  sign:  { day:120, occ:3, title:'建物の看板について', body:'管理会社の藤井さんから、ご提案が届きました。\n\n「そろそろ、建物の看板を新しくしてみませんか？ 住宅らしい、落ち着いた看板にすると、初めて来る方も安心しますよ」' },
+  mail:  { day:150, occ:3, title:'集合ポストについて', body:'管理会社の藤井さんから、ご提案が届きました。\n\n「郵便受けが、だいぶ古くなりましたね。新しい集合ポストにすると、住んでいる方も使いやすいと思います」' },
+  rail:  { day:210, occ:2, title:'ベランダの手すりについて', body:'管理会社の藤井さんから、ご提案が届きました。\n\n「ベランダの手すり、色あせが目立ってきましたね。塗り直すと、見た目も気持ちもすっきりしますよ」' },
+  entry: { day:270, occ:0, title:'共用入口の改修について', body:'管理会社の藤井さんから、ご提案が届きました。\n\n「入口まわりを、思い切って新しくしませんか？ 電子錠やセンサー照明も付けられますから、夜の安心にもつながりますよ。急がなくて大丈夫ですからね」' },
+  paint: { day:390, occ:4, title:'外壁の塗り替えについて', body:'管理会社の藤井さんから、ご提案が届きました。\n\n「外壁の色あせが、少し目立ってきましたね。塗り替えると、建物の印象がずいぶん変わりますよ。まとまったお金がかかりますから、お店の様子を見て、無理のないときで大丈夫です。色もお好みで選べますからね」' }
+};
+function _fujiiExtCase(key, bi){
+  const b = G.buildings[bi], d = APT_EXT[key], o = APT_EXT_OFFER[key], pre = G.buildings.length > 1 ? b.name + ' ' : '';
+  return { id:'chr_fujii_ext_' + key, repeatable:false, domain:'landlord', sender:'管理会社（藤井）', icon:d.icon, apCost:0, expireDays:45, category:'mgmt', _noPend:true, _fujiiExt:{ key, bi },
+    title:pre + o.title, body:o.body.replace(/\n/g, '<br>'),
+    choices:[
+      { label:'建物の改修を見る', cost:0, noAP:true, effects:{ aptExtOpen:{ bi, key } }, label2:'決めるのは、あとからでも大丈夫', storyTag:'' },
+      { label:'今は保留する', cost:0, noAP:true, effects:{}, label2:'あとから「建物の改修」でできます', storyTag:'' } ] };
+}
+function _fujiiExtOfferTick(td, day){
+  const P = _fujiiP();
+  if(P.ledOffered == null || P.plantOffered == null) return;                  // 照明・花壇の提案が先
+  if(G.cases.some(c => c && c._fujiiExt && !c.resolved)) return;
+  if(P.extLastTd != null && td - P.extLastTd < APT_EXT_SPACING) return;
+  if(G.cases.some(c => c && !c.resolved && c.character)) return;
+  const bi = _fujiiTargetBi(), b = bi >= 0 ? G.buildings[bi] : null;
+  if(!b || !_isStoreAptBuilding(b) || aptExtWorking(b)) return;
+  if(!P.extOffered || typeof P.extOffered !== 'object') P.extOffered = {};
+  const key = APT_EXT_ORDER.find(k => !Number.isFinite(P.extOffered[k]) && !aptExtHas(b, k));   // 順番に1件ずつ(発注済み・提案済みは飛ばす)
+  if(!key) return;
+  const o = APT_EXT_OFFER[key], d = APT_EXT[key];
+  const occ = (b.rooms || []).filter(r => r && r.tenant).length;
+  if(day < o.day || occ < o.occ) return;
+  if(key === 'entry' && !aptHasUpg(b, 'led')) return;                         // 入口: 照明の整備のあとに
+  if(key === 'paint' && aptExtDoneCount(b) < 2) return;                       // 外壁: ほかの外観改修を2件終えたあとに
+  if(G.money < d.cost + APT_EXT_RESERVE) return;                              // 提案の現金条件(発注後に50万円以上)
+  addCase(_fujiiExtCase(key, bi));
+  if(G.cases.some(c => c && c.id === 'chr_fujii_ext_' + key)){
+    P.extOffered[key] = td; P.extLastTd = td;
+    addNews('📨 管理会社の藤井さんから、建物の改修のご提案が届きました');
+  }
+}
+
+// ── 完成後の感謝(整備の感謝と同じ仕組み。評判は動かさない) ──
+function _aptExtThanksLine(t, key, newcomer){
+  const ty = String(t.type || ''), age = Number(t.age);
+  const k = /学生/.test(ty) ? 's' : /子育て|家族|世帯/.test(ty) ? 'f' : (/高齢|シニア|年金|嘱託/.test(ty) || (Number.isFinite(age) && age >= 65)) ? 'e' : 'w';
+  const L = {
+    sign:{ s:['看板が新しくなって、友だちに場所を説明しやすくなりました。', '看板がわかりやすくて、友だちも迷わず来られます。'], f:['看板が新しくなって、宅配の人にも場所が伝わりやすいです。', '看板がわかりやすくて、宅配も助かります。'],
+           e:['看板が新しくなって、立派な建物に見えますね。', '看板がきれいで、気持ちのいい建物ですね。'], w:['看板が新しくなって、人を呼ぶときも説明しやすくなりました。', '看板がわかりやすくて、説明しやすいです。'] },
+    mail:{ s:['ポストが新しくなって、郵便物が見つけやすくなりました。', 'ポストが新しくて、郵便物がわかりやすいです。'], f:['ポストが新しくなって、荷物や郵便が届いているか、すぐわかります。', 'ポストがきれいで、郵便物が整理しやすいです。'],
+           e:['新しいポストは、郵便物が取り出しやすくて助かります。', 'ポストが取り出しやすくて、助かっています。'], w:['ポストが新しくなって、郵便の受け取りが楽になりました。', 'ポストが使いやすくて、助かっています。'] },
+    rail:{ s:['ベランダの手すりがきれいになって、気持ちがいいです。', 'ベランダがすっきりしていて、気持ちがいいです。'], f:['手すりがきれいになって、子どもとベランダに出ても安心です。', 'ベランダの手すりがきれいで、子どもも安心して出られます。'],
+           e:['手すりがきれいになって、ベランダに出るのが気持ちよくなりました。', 'ベランダの手すりがきれいで、気持ちよく使えます。'], w:['ベランダの手すりがきれいになって、洗濯物を干すのも気持ちいいです。', 'ベランダがきれいで、気持ちよく使えます。'] },
+    entry:{ s:['入口が新しくなって、バイト帰りの夜も安心です。', '入口が新しくて、夜に帰っても安心です。'], f:['入口に電子錠が付いて、子どもと帰る夜も安心です。', '入口の鍵がしっかりしていて、子どもがいても安心です。'],
+            e:['入口が新しくなって、出入りがしやすくなりました。', '入口が出入りしやすくて、助かっています。'], w:['入口が新しくなって、遅く帰っても安心です。', '入口に鍵とセンサー照明があって、遅く帰っても安心です。'] },
+    paint:{ s:['建物がきれいになって、帰ってくるのが少し楽しみになりました。', '建物がきれいで、気持ちよく暮らせています。'], f:['外壁がきれいになって、子どもも喜んでいます。', '建物がきれいで、気持ちよく暮らせています。'],
+            e:['外壁がきれいになって、見るたびに気持ちが明るくなります。', '建物がきれいで、気持ちよく暮らせています。'], w:['建物がきれいになって、帰ってくるのが楽しみになりました。', '建物がきれいで、気持ちよく暮らせています。'] }
+  };
+  return L[key][k][newcomer ? 1 : 0];
+}
+function _aptExtThanksTick(td){
+  if(G._aptPosDay === td || G.day === 1) return;
+  if(G.buildings.some(b => (b.rooms || []).some(r => r && r.posAt === td))) return;
+  for(let bi = 0; bi < G.buildings.length; bi++){
+    const b = G.buildings[bi];
+    if(!b.ext || typeof b.ext !== 'object') continue;
+    for(const key of APT_EXT_ORDER){
+      const u = b.ext[key];
+      if(!u || u.st !== 'done' || u.thanks !== 'pending' || td < u.thanksDay) continue;
+      const cands = [];
+      (b.rooms || []).forEach((r, ri) => { const t = r && r.tenant; if(t && !t.isCharacter && !r.nt) cands.push({ r, ri, t }); });
+      if(!cands.length) continue;
+      const pick = cands[Math.floor(Math.random() * cands.length)], t = pick.t, def = APT_EXT[key];
+      const newcomer = Number.isFinite(t.movedInTotalDays) && t.movedInTotalDays > u.done;
+      const id = 'aptext_thanks_' + bi + '_' + key;
+      u.thanks = 'done'; u.thanksTd = td; u.thanksTo = t.name;
+      if(G.cases.some(c => c && c.id === id)) continue;
+      addCase({ id, repeatable:false, domain:'landlord', sender:'入居者', icon:def.thanksIcon, apCost:0, expireDays:30, category:'ops', _noPend:true,
+        _aptUpgThanks:{ bi, ri:pick.ri, key, name:t.name },
+        title:(G.buildings.length > 1 ? b.name + ' ' : '') + def.thanksTitle,
+        body:pick.r.num + '号室の' + _aptCallName(t.name) + 'が、声をかけてくれました。<br><br>「' + _aptExtThanksLine(t, key, newcomer) + '」',
+        choices:[{ label:'「喜んでいただけて何よりです」と伝える', cost:0, noAP:true, effects:{ aptExtThanks:{ bi, ri:pick.ri, key, name:t.name } }, label2:'ありがとうを受け取る', storyTag:_aptCallName(t.name) + 'の声が、整えた甲斐を教えてくれた。' }] });
+      G._aptPosDay = td;
+      addNews('💌 ' + b.name + '：' + _aptCallName(t.name) + 'から、' + def.name.replace(/の(交換|塗装|改修)$/, '') + 'について声が届きました');
+      notify('💌 ' + _aptCallName(t.name) + 'から声が届きました', 'gold');
+      fujiiTrust('thanks');
+      return;
+    }
+  }
+}
+function _aptApplyExtThanks(o){   // 返信したときの効果(一度だけ)。評判は動かさない。送信者が退去・入れ替わりの場合は、満足度を加算しない
+  const b = G.buildings[o.bi], r = b && b.rooms && b.rooms[o.ri];
+  if(r && r.tenant && r.tenant.name === o.name) r.satisfaction = Math.min(100, safeNumber(r.satisfaction, 70) + 1);
+  notify('💌 ' + _aptCallName(o.name) + 'の声が届きました', 'gold');
 }
 
 // ─────────── 季節売上係数 ───────────
@@ -3642,7 +4195,7 @@ function startGame(){
     narita:    { met:true,  level:1, notes:[], complete:false },
     midori:    { met:false, level:0, notes:[], complete:false },
   };
-  G.fujiiPlan = { metTd:null, ledOffered:null, plantOffered:null, repairsDone:0, helloTd:null };   // Phase3: 藤井さんとの進行(出会い日・提案日・完了した工事数)
+  G.fujiiPlan = { metTd:null, ledOffered:null, plantOffered:null, repairsDone:0, helloTd:null, extOffered:{}, extLastTd:null };   // Phase3: 藤井さんとの進行(出会い日・提案日・完了した工事数)
   addHistory('🌱', '創業 — 舞昆茶屋・桜橋ハイツを引き継ぐ');
   // 初期状態：入居率50%・メニューなし・スタッフなし
   G.buildings[0].rooms[2].tenant=null; // 103空室
@@ -4240,7 +4793,7 @@ function monthlyTick(){
           onTenantLeft(G.buildings.indexOf(b), b.rooms.indexOf(r), { kind:'unhappy' });   // 満足度低下による退去(退去経路を共通化。予告中なら予告は無効になる)
         } else {
           // 月次の満足度の変動: 部屋のグレードで少し変わる(グレード未設定の旧セーブの部屋は従来どおり)
-          r.satisfaction=Math.min(100, r.satisfaction+Math.random()*3-Math.max(0, [1.0,0.5,0.2][roomGrade(r)] - (aptHasUpg(b,'led') ? APT_UPG.led.decayEase : 0)));   // 共用部LED照明を整備済みなら低下を0.2やわらげる(0を下回らない=増加は追加しない)
+          r.satisfaction=Math.min(100, r.satisfaction+Math.random()*3-aptMonthlyDecay(b, r));   // 共用部LED照明を整備済みなら低下を0.2やわらげる(0を下回らない=増加は追加しない)
           aptMonthlyRoom(b, G.buildings.indexOf(b), r, b.rooms.indexOf(r));   // 自然退去の予告・肯定的な入居者イベント
         }
       }
@@ -8376,8 +8929,10 @@ async function _aptWalkLoop(tok,cont){
   }
 }
 
-function _renderAptFacade3F(b){
+function _renderAptFacade3F(b, pv){
   const nm = String(b.name || '');
+  const V = _aptExtView(b, pv), PA = V.paint ? APT_PAINT[V.paint] : null;   // Phase4C: 建物の改修の状態(pv=発注前の完成イメージ)
+  const ck = nm + '|' + (V.paint || '') + (V.mail ? 'm' : '') + (V.sign ? 's' : '') + (V.entry ? 'e' : '');   // 静的部分のキャッシュは、外壁の色・ポスト・看板・入口の状態ごとに分ける
   const cr='#f5ead0', woodM='#8c6030', wood='#a87840', woodD='#6a4820', woodX='#5f3f1e', roof='#7a5228';
   const glass='#bcd6dd', glassD='#a0c0c8', warm='#f7d98a', warm2='#f3d58a';
   const red='#7a1a1a', red2='#721818', green='#4f7f63', greenD='#35604a', stone='#8a8478';
@@ -8419,7 +8974,7 @@ function _renderAptFacade3F(b){
     }
     R(x-2,y+28,44,3,wood);                           // 窓台
   };
-  const rail=(x,T0)=>{ R(x-6,T0+45,52,2,woodD); R(x-6,T0+48,52,1,woodD); R(x-4,T0+41,2,8,woodD); R(x+20,T0+41,2,8,woodD); R(x+42,T0+41,2,8,woodD); };
+  const rail=(x,T0)=>{ const RC=V.rail?APT_RAIL_COLOR[0]:woodD; R(x-6,T0+45,52,2,RC); R(x-6,T0+48,52,1,RC); R(x-4,T0+41,2,8,RC); R(x+20,T0+41,2,8,RC); R(x+42,T0+41,2,8,RC); if(V.rail){ const RH=APT_RAIL_COLOR[1]; R(x-6,T0+45,52,1,RH); R(x-4,T0+41,2,1,RH); R(x+20,T0+41,2,1,RH); R(x+42,T0+41,2,1,RH); } };
 
   // ── 生活感(Phase A3): ベランダの構造+入居中の部屋だけの小物。位置は部屋番号で固定(乱数・住人属性とは無関係) ──
   // deckBack: 手すりより奥。庇の裏の影・床の天面(全6室)と、植木鉢(手すりの内側=手すりが鉢の手前に重なる)
@@ -8446,11 +9001,11 @@ function _renderAptFacade3F(b){
   };
 
   // ── 静的部分(キャッシュ): 空・外壁・帯・屋根 ──
-  let c = _APT3F_CACHE[nm];
+  let c = _APT3F_CACHE[ck];
   if(!c){
     R(0,0,340,230,'#d6e8ee'); R(0,130,340,72,'#e4ecd8');
-    R(20,28,300,110,'#f0e4cc'); R(20,140,300,62,'#ecdfc0');
-    R(20,78,300,6,wood); R(20,83,300,2,woodD); R(20,134,300,6,wood); R(20,139,300,2,woodD);
+    R(20,28,300,110,PA?PA.wall[0]:'#f0e4cc'); R(20,140,300,62,PA?PA.wall[1]:'#ecdfc0');
+    { const BA=PA?PA.band[0]:wood, BB=PA?PA.band[1]:woodD; R(20,78,300,6,BA); R(20,83,300,2,BB); R(20,134,300,6,BA); R(20,139,300,2,BB); }
     R(60,0,8,8,stone); R(30,4,280,6,roof); R(30,4,280,1,wood); R(12,10,316,6,wood);
     R(16,16,308,12,roof); R(16,21,308,1,woodX); R(16,26,308,2,woodX);
     const top = h; h='';
@@ -8465,18 +9020,46 @@ function _renderAptFacade3F(b){
     R(139,162,28,31,red); R(169,162,28,31,red2); R(150,169,5,5,cr); R(180,169,5,5,cr); R(137,193,64,9,'#c09448');
     R(206,142,6,60,woodM); R(206,142,2,60,wood);
     // 1階右: アパート共用入口(緑の扉・庇・表札・郵便受け)
-    R(218,142,74,11,cr); R(218,142,74,1,wood); R(218,152,74,1,wood);
-    T(218,142,74,11,9,8,greenD,"'Noto Sans JP',sans-serif",0,nm.replace(/[&<>"]/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[ch])));
+    const nmE = nm.replace(/[&<>"]/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[ch]));
+    if(V.sign){   // 看板の交換後: 住宅らしい表札型(クリーム地+緑の縁+桜のマーク)
+      R(214,140,82,15,'#4f7f63'); R(215,141,80,13,'#fbf6e8'); R(215,153,80,1,'#e4dcc4');
+      R(218,144,7,7,'#f1a9bd'); R(220,143,3,9,'#f1a9bd'); R(217,146,9,3,'#f1a9bd'); R(221,147,1,1,'#c4456f');
+      T(228,141,64,13,11,9,'#2f5a45',"'Noto Sans JP',sans-serif;font-weight:700",1,nmE);
+    } else {
+      R(218,142,74,11,cr); R(218,142,74,1,wood); R(218,152,74,1,wood);
+      T(218,142,74,11,9,8,greenD,"'Noto Sans JP',sans-serif",0,nmE);
+    }
+    if(V.entry){   // 共用入口の改修後: 木目の庇・石タイルの壁・ステンレス枠のガラス両開き扉(扉の位置は元と同じ)・電子錠・センサー照明・ステップと手すり
+      R(220,153,70,3,'#3d3a36'); R(222,156,66,7,'#b98a52'); for(let sx=224;sx<288;sx+=6) R(sx,156,1,7,'#9a7040'); R(220,162,70,3,'#2c2926'); R(222,163,66,1,'rgba(255,255,255,.18)');
+      R(222,165,62,37,'#d8cfbd'); for(let ty=170;ty<202;ty+=6) R(222,ty,62,1,'#c3b9a3'); for(let tx=228;tx<284;tx+=10) R(tx,165,1,37,'#c9bfab');
+      R(228,167,52,35,'#3e444a'); R(230,169,23,33,'#bcd6dd'); R(256,169,23,33,'#bcd6dd'); R(253,169,3,33,'#3e444a');
+      R(232,171,4,1,'#e6f1f5'); R(235,173,3,1,'#e6f1f5'); R(258,171,4,1,'#e6f1f5'); R(261,173,3,1,'#e6f1f5'); R(230,196,23,6,'#a0c0c8'); R(256,196,23,6,'#a0c0c8');
+      R(249,182,2,10,'#c8cfd4'); R(258,182,2,10,'#c8cfd4');
+      R(281,172,3,7,'#2c343a'); R(282,173,1,1,'#7fe08a'); R(282,175,1,1,'#c8cfd4'); R(282,177,1,1,'#c8cfd4');   // 電子錠(暗証番号)
+      R(250,164,12,2,'#e9e4d0'); R(254,165,4,1,'#fff6c8');                                                         // 人感センサー付き照明
+      R(224,200,60,2,'#b9ae98'); R(222,202,64,3,'#a59a84'); R(238,198,30,2,'#7a4f26');
+      R(219,180,2,22,'#9aa3ab'); R(219,180,5,2,'#b9c3cb'); R(285,184,2,18,'#9aa3ab'); R(282,184,5,2,'#b9c3cb');
+    } else {
     R(222,154,66,9,green); R(222,154,66,2,'#6f9f83'); R(220,162,70,3,greenD);
     R(226,165,58,37,greenD); R(230,168,50,34,green); R(238,172,34,16,glass); R(254,172,2,16,greenD);
     R(238,192,34,2,greenD); R(272,194,3,3,warm2);
-    R(296,174,9,13,stone); R(297,177,7,1,'#d6e8ee'); R(297,181,7,1,'#d6e8ee');
+    }
+    if(V.mail){   // 集合ポストの交換後: ステンレスの集合ポスト(6世帯分・2列×3段)
+      R(295,165,13,24,'#3a444c'); R(295,165,13,1,'#6b7882'); R(296,189,11,1,'rgba(0,0,0,.25)');
+      for(let col=0;col<2;col++) for(let row=0;row<3;row++){ const bx=296+col*6, by=167+row*7;
+        R(bx,by,5,6,'#b9c3cb'); R(bx,by,5,1,'#e6ecf0'); R(bx,by+5,5,1,'#8a949c'); R(bx+1,by+2,3,1,'#2c343a'); R(bx+1,by+4,3,1,(row+col)%2?'#d9534f':'#f0c04a'); }
+    } else { R(296,174,9,13,stone); R(297,177,7,1,'#d6e8ee'); R(297,181,7,1,'#d6e8ee'); }
+    if(V.sign){   // 袖看板: 右の壁に縦長の表札(窓・ベランダの外)
+      R(305,36,14,88,'#4f7f63'); R(306,37,12,86,'#fbf6e8'); R(311,30,2,6,'#6a4820'); R(309,125,6,2,'rgba(0,0,0,.18)');
+      R(309,40,7,7,'#f1a9bd'); R(311,39,3,9,'#f1a9bd'); R(308,42,9,3,'#f1a9bd'); R(312,43,1,1,'#c4456f');
+      h+='<span class="apt3f-t" style="left:'+(306/3.4).toFixed(3)+'%;top:'+(50/2.3).toFixed(3)+'%;width:'+(12/3.4).toFixed(3)+'%;height:'+(70/2.3).toFixed(3)+'%;writing-mode:vertical-rl;color:#2f5a45;font-family:\'Noto Sans JP\',sans-serif;font-weight:700;font-size:10px;font-size:max(9px,calc(100cqw*10/340));letter-spacing:1px">'+nmE+'</span>';
+    }
     // 歩道・道路・植木
     R(224,202,62,3,'#b8a888'); R(0,202,340,5,'#d8c9a3'); R(220,205,70,2,'#a89878');
     R(0,207,340,23,'#8f8a7e'); R(0,207,340,2,'#6f6a5e');
     [20,70,120,170,220,270].forEach(x=>R(x,219,26,2,'#e4dcc0'));
     [4,316].forEach(x=>{ R(x,180,14,16,'#508030'); R(x-2,182,18,10,'#639922'); R(x+1,194,12,9,'#b87040'); });
-    c = _APT3F_CACHE[nm] = {top, bottom:h};
+    c = _APT3F_CACHE[ck] = {top, bottom:h};
     h='';
   }
 
@@ -8502,14 +9085,14 @@ function _renderAptFacade3F(b){
   if(hasLed){   // 入口の左右に灯具(あたたかい光のにじみ付き)・庇の下のダウンライト・扉に落ちる光・歩道の光だまり・看板の明るみ。通常の表示サイズで、入口まわりの印象が変わるように
     R(218,142,74,11,'rgba(255,224,130,.30)');                                                                                          // 看板が照らされる
     const lamp=(cx)=>{   // cx: 灯具の中心x。壁の面(y165-181)に付ける
-      R(cx-17,160,34,36,'rgba(255,196,70,.14)'); R(cx-13,163,26,29,'rgba(255,204,84,.20)'); R(cx-9,166,18,22,'rgba(255,214,100,.30)'); R(cx-6,169,12,16,'rgba(255,230,140,.45)');   // 光のにじみ(外側ほど淡く)
+      if(!V.entry){ R(cx-17,160,34,36,'rgba(255,196,70,.14)'); R(cx-13,163,26,29,'rgba(255,204,84,.20)'); } R(cx-9,166,18,22,'rgba(255,214,100,.30)'); R(cx-6,169,12,16,'rgba(255,230,140,.45)');   // 光のにじみ(外側ほど淡く。入口を改修済みなら外側は省く)
       R(cx-5,165,10,2,'#2e2e2e'); R(cx-4,167,8,1,'#4a4a4a');                                                                              // 取り付け・笠
       R(cx-4,168,8,11,'#ffd84a'); R(cx-3,169,6,9,'#fff0a8'); R(cx-1,170,2,6,'#ffffff');                                                   // 灯り
       R(cx-5,179,10,2,'#2e2e2e');                                                                                                         // 底
     };
     lamp(218); lamp(292);
-    [239,255,271].forEach(x=>{ R(x-2,165,5,1,'#fff6c8'); R(x-3,166,7,4,'rgba(255,240,160,.45)'); R(x-5,170,11,5,'rgba(255,236,150,.30)'); R(x-7,175,15,7,'rgba(255,232,140,.20)'); R(x-9,182,19,8,'rgba(255,230,130,.12)'); });   // 庇の下のダウンライトと、扉を照らす光
-    R(226,165,58,37,'rgba(255,220,120,.12)');                                                                                           // 扉全体のあたたかみ
+    [239,255,271].forEach(x=>{ R(x-2,165,5,1,'#fff6c8'); if(V.entry){ R(x-3,164,7,3,'#ffe27a'); R(x-2,165,5,1,'#fffbe0'); R(x-3,167,7,3,'rgba(255,228,120,.55)'); R(x-5,170,11,4,'rgba(255,228,120,.28)'); return; } R(x-3,166,7,4,'rgba(255,240,160,.45)'); R(x-5,170,11,5,'rgba(255,236,150,.30)'); R(x-7,175,15,7,'rgba(255,232,140,.20)'); R(x-9,182,19,8,'rgba(255,230,130,.12)'); });   // 庇の下のダウンライトと、扉を照らす光(入口を改修済みなら控えめ)
+    if(V.entry){ R(230,169,23,33,'rgba(255,224,132,.72)'); R(256,169,23,33,'rgba(255,224,132,.72)'); R(249,182,2,10,'#c8cfd4'); R(258,182,2,10,'#c8cfd4'); } else R(226,165,58,37,'rgba(255,220,120,.12)');                                                                                           // 扉全体のあたたかみ
     R(216,198,80,7,'rgba(255,232,140,.60)'); R(224,194,64,4,'rgba(255,232,140,.26)');                                                    // 歩道・足元の光だまり
   }
   if(hasPlant){ // 入口の右に長い花壇(色とりどりの花)、左に小さな花壇。歩道(y>=203)には掛けない。右の植木(元の位置)は花壇の奥に隠れる。郵便受けは見える高さに残す
@@ -8517,8 +9100,8 @@ function _renderAptFacade3F(b){
     bed(286,52); bed(211,16);
     const gr='#4f9a3c', gl='#6dbb4e', gd='#3a7f2e';
     R(287,184,9,8,gr); R(288,180,6,5,gl);                                      // 右の花壇: 郵便受けの左
-    R(297,188,9,5,gr);                                                         // 郵便受けの前(低く)
-    R(307,172,31,21,gr); R(309,168,11,6,gl); R(322,170,13,5,gl); R(307,182,31,3,gd); R(298,190,7,3,gd);   // 郵便受けの右: 高く茂らせて、元の植木をおおう
+    if(V.mail) R(297,191,9,3,gr); else R(297,188,9,5,gr);                       // 郵便受けの前(低く。集合ポストは見えるように、さらに低く)
+    R(307,172,31,21,gr); R(309,168,11,6,gl); R(322,170,13,5,gl); R(307,182,31,3,gd); if(!V.mail) R(298,190,7,3,gd);   // 郵便受けの右: 高く茂らせて、元の植木をおおう
     R(212,182,14,10,gr); R(214,178,9,5,gl);                                    // 左の花壇
     const fl=(x,y,c)=>{ R(x,y,5,5,c); R(x+1,y+1,3,3,'#fff3a8'); R(x+2,y+2,1,1,'#e0a020'); };   // 花(5x5・中心は黄色)
     [[288,176,'#ef5b8c'],[291,184,'#ffd23c'],[299,185,'#ffffff'],[302,188,'#ef5b8c'],
@@ -8526,8 +9109,22 @@ function _renderAptFacade3F(b){
      [309,180,'#ffffff'],[316,183,'#ff8a3c'],[323,181,'#ffd23c'],[329,184,'#b66ad8'],[333,179,'#ffffff'],
      [213,177,'#ef5b8c'],[218,180,'#ffd23c'],[222,176,'#ffffff'],[215,185,'#ffffff'],[221,185,'#ef5b8c']].forEach(f=>fl(f[0],f[1],f[2]));
   }
-  const fac = h; h = hWin;
-  const facLabel = (hasLed ? '・共用入口に照明' : '') + (hasPlant ? '・入口わきに花壇' : '');
+  const fac0 = h; h = '';
+  if(V.work){   // 工事中の表示(家賃・歩行・窓の生活感には影響しない。養生シートは半透明)
+    const SH='rgba(150,178,198,.78)', TP='#f2c94c';
+    const plate=(x,y,w,txt)=>{ R(x-1,y-1,w+2,13,'#6a4820'); R(x,y,w,11,TP); R(x,y,w,1,'#fbe08a'); T(x,y,w,11,8,8,'#4a2f10',"'Noto Sans JP',sans-serif",0,txt); };
+    if(V.work==='paint'){   // 2・3階全体を半透明の養生シートと足場で覆う
+      R(20,28,300,110,'rgba(150,178,198,.55)'); for(let k=0;k<9;k++) R(20,32+k*11,300,1,'rgba(255,255,255,.28)'); for(let x=24;x<320;x+=6) R(x,28,1,110,'rgba(255,255,255,.10)');
+      [22,76,130,184,238,292,316].forEach(x=>{ R(x,26,2,114,'#7d8389'); R(x,26,1,114,'#aab0b6'); });
+      [52,77,102,127].forEach(y=>{ R(14,y,308,2,'#6d737a'); R(14,y,308,1,'#b5bbc1'); });
+      R(142,86,56,14,'#6a4820'); R(143,87,54,12,TP); R(143,87,54,1,'#fbe08a'); T(143,87,54,12,9,9,'#4a2f10',"'Noto Sans JP',sans-serif;font-weight:700",0,'外壁塗装中');
+    } else if(V.work==='sign'){ R(214,142,82,13,SH); R(214,142,82,2,TP); plate(224,143,62,'看板工事中');
+    } else if(V.work==='mail'){ R(293,163,16,28,SH); R(293,163,16,2,TP); R(297,191,7,6,'#e8742a'); R(298,190,5,2,'#ffffff');
+    } else if(V.work==='rail'){ _APT3F_SLOTS.forEach(s=>{ R(s.x-6,s.T0+41,52,9,SH); }); plate(137,86,66,'手すり塗装中');
+    } else if(V.work==='entry'){ R(216,166,78,37,'#e9ecee'); for(let x=216;x<294;x+=8) R(x,168,4,35,'#d7dcdf'); R(216,166,78,3,TP); R(214,166,3,37,'#9aa3ab'); R(293,166,3,37,'#9aa3ab'); plate(228,182,54,'入口改修中'); }
+  }
+  const fac = fac0 + h; h = hWin;
+  const facLabel = (hasLed ? '・共用入口に照明' : '') + (hasPlant ? '・入口わきに花壇' : '') + (V.paint ? '・外壁は' + APT_PAINT[V.paint].name : '') + (V.sign ? '・新しい看板' : '') + (V.mail ? '・集合ポスト' : '') + (V.entry ? '・改修した共用入口' : '') + (V.rail ? '・塗装した手すり' : '') + (V.work ? '・' + APT_EXT[V.work].name + '中' : '');
   return '<div class="apt3f" role="img" aria-label="'+label+facLabel+'">'+c.top+h+c.bottom+fac+'</div>';
 }
 
@@ -14214,6 +14811,7 @@ function renderTodayMood(){
 function isCaseStillApplicable(c){
   // 藤井さんの挨拶: 出会い済みなら重複させず静かに閉じる / 整備の提案: 対象の建物が整備済み(または無い)なら静かに閉じる
   if(c && !c.resolved && c._fujiiHello && fujiiMet() && c !== G.activeEvent){ c.resolved = true; c._autoSkipped = true; return false; }
+  if(c && !c.resolved && c._fujiiExt){ const _eb = (G.buildings || [])[c._fujiiExt.bi]; if(!_eb || aptExtHas(_eb, c._fujiiExt.key) || (_eb.ext && _eb.ext[c._fujiiExt.key])){ c.resolved = true; c._autoSkipped = true; return false; } }   // 建物の改修の提案: すでに発注・完成していれば静かに閉じる
   if(c && !c.resolved && c._fujiiUpg){ const _fb = (G.buildings || [])[c._fujiiUpg.bi]; if(!_fb || aptHasUpg(_fb, c._fujiiUpg.key)){ c.resolved = true; c._autoSkipped = true; return false; } }
   // 部屋・入居者に紐づく案件: 対象が変わっていたら一覧に出さず、静かに閉じる(別の入居者への影響・二重処理を防ぐ)
   if(c && !c.resolved && c._aptTgt && !aptCaseCheck(c).ok){ c.resolved = true; c._autoSkipped = true; return false; }
@@ -15856,6 +16454,8 @@ function chooseEvent(idx, useFatigue){
     if(_fr){ _fr.fh = _fr.fh || {}; _fr.fh[ev._aptTgt.fk] = _aptTd(); }   // 解決済みの同種不具合は120日再発させない
   }
   if(fx.aptUpgOpen){ const _uo = fx.aptUpgOpen; setTimeout(() => openAptUpgradeModal(_uo.bi, _uo.key), 150); }   // 「建物の整備を見る」
+  if(fx.aptExtOpen){ const _xo = fx.aptExtOpen; setTimeout(() => openAptExtModal(_xo.bi, _xo.key), 150); }   // 「建物の改修を見る」
+  if(fx.aptExtThanks && !ev._thanksDone){ ev._thanksDone = true; _aptApplyExtThanks(fx.aptExtThanks); }
   if(fx.aptThanks && !ev._thanksDone){ ev._thanksDone = true; _aptApplyThanks(fx.aptThanks); }   // 感謝への返信(一度だけ)
   if(fx.repairOrder){
     const _ro = fx.repairOrder, _ropt = aptApplyOrder(_ro.bi, _ro.ri, _ro.plan, _ro.left);
@@ -18889,6 +19489,7 @@ function openRentModal(bi,ri,keepMore){
     const stepBtn = (lbl, sub, js) => `<button class="choice-btn" style="flex:1;padding:12px 6px;text-align:center" onclick="${js}"><div class="choice-lbl" style="font-size:16px">${lbl}</div><div class="choice-eff" style="margin-top:2px;font-size:11px">${sub}</div></button>`;
     showActionModal(`
       <div class="modal-title">🏠 ${r.num}号室</div>
+      ${_aptRoomInteriorHtml(r)}
       ${_aptRentPanel(b,r,shown, draft!=null?'調整中：確定するまで AP はかかりません':'')}
       <div style="display:flex;gap:8px;margin-bottom:10px">
         ${draft!=null
@@ -18900,12 +19501,14 @@ function openRentModal(bi,ri,keepMore){
           ? `<button class="choice-btn choice-btn-primary" style="padding:16px;text-align:center" onclick="startRecruiting(${bi},${ri},${shown});closeActionModal()"><div class="choice-lbl">📋 この賃料で募集を開始する</div><div class="choice-eff" style="color:inherit">AP -10</div></button>
              <button class="choice-btn" style="padding:12px;text-align:center" onclick="closeActionModal()"><div class="choice-lbl" style="font-weight:600">あとで決める</div></button>`
           : `<button class="choice-btn" style="padding:12px;text-align:center" onclick="closeActionModal()"><div class="choice-lbl" style="font-weight:600">このまま待つ</div></button>`}
-      </div>`);
+      </div>
+      ${_aptRoomHistoryHtml(r)}`);
     return;
   }
   const noticeHtml = r.nt ? `<div class="modal-body" style="color:#b26a00">📮 ${_aptDateLabel(r.nt.leaveDay)}ごろ退去予定（${r.nt.reason}）。それまでは入居中で、家賃も入ります。</div>` : '';
   showActionModal(`
     <div class="modal-title">🏠 ${r.num}号室</div>
+    ${_aptRoomInteriorHtml(r)}
     <div class="card-story"><strong>${t.name}</strong>（${t.age||'?'}歳・${t.type}）<br>${t.bio}<br><br><em>${t.dream}</em></div>
     ${noticeHtml}
     <div class="modal-body">賃料: <strong>${fmt(r.rent)}/月</strong><br>満足度: ${Math.round(r.satisfaction)}%<br><small>⚠️ 値上げすると退去リスクが増えます</small></div>
@@ -18920,6 +19523,7 @@ function openRentModal(bi,ri,keepMore){
       </button>
       <button class="choice-btn" onclick="closeActionModal()"><div class="choice-lbl">現状維持</div><div class="choice-eff"></div></button>
     </div>
+    ${_aptRoomHistoryHtml(r)}
   `);
 }
 // 原状回復(修繕待ち・工事中)の部屋カードから開く画面。案件を閉じていても、ここからいつでも発注できる
@@ -18933,14 +19537,14 @@ function openRepairModal(bi,ri){
     inner=`<div class="modal-body">🔨 工事中です（${o}）。<br>完了まであと<strong>${left}日</strong>。<br>完了すると、募集を始められます。</div>
       <div class="modal-choices"><button class="choice-btn" onclick="closeActionModal()"><div class="choice-lbl">閉じる</div><div class="choice-eff"></div></button></div>`;
   } else if(!rw.reported){
-    inner=`<div class="modal-body">🔧 修繕待ちです。<br>後日、管理会社から室内確認の報告が届きます。<br>報告が届いてから、原状回復を手配できます。</div>
+    inner=`${_aptRoomInteriorHtml(r)}<div class="modal-body">🔧 修繕待ちです。<br>後日、管理会社から室内確認の報告が届きます。<br>報告が届いてから、原状回復を手配できます。</div>
       <div class="modal-choices"><button class="choice-btn" onclick="closeActionModal()"><div class="choice-lbl">閉じる</div><div class="choice-eff"></div></button></div>`;
   } else {
     const opts=aptRepairOptions(b,r);
     inner=aptRepairSheetHtml(b,r,opts,{ acts:opts.map(o=>()=>aptOrderFromRoom(bi,ri,o.plan)), holdLabel:'今は発注しない', holdAct:'closeActionModal()' })
       ;
   }
-  showActionModal(`<div class="modal-title">🔧 ${r.num}号室の原状回復</div>${inner}`);
+  showActionModal(`<div class="modal-title">🔧 ${r.num}号室の原状回復</div>${inner}${_aptRoomHistoryHtml(r)}`);
 }
 // 初期チュートリアルStep3専用：物件タブへ移動してチュートリアルカードを表示
 function _goToInitialPropertySetup(){
@@ -20867,6 +21471,7 @@ function renderApt(){
       ${aptStateBreakdownHtml(b)}
     </div>
     ${_renderAptUpgradeCard(bi, b)}
+    ${_renderAptExtCard(bi, b)}
     <div class="card" id="apt-seek-anchor">
       <div class="card-ttl">🏠 各部屋の住人</div>
       ${b.rooms.map((r,ri)=>{
@@ -21312,7 +21917,7 @@ function renderFinance(){
 }
 
 // ─────────── ANALYTICS ───────────
-const GAME_VERSION = 'v1.2.0'; // ← バージョン更新時はここだけ変える
+const GAME_VERSION = 'v1.3.0'; // ← バージョン更新時はここだけ変える
 
 // GASのウェブアプリURLをここに設定（空欄ならconsole出力のみ）
 const GAS_URL = 'https://script.google.com/macros/s/AKfycbxM8XA5eI_-DMsLW8iqRnFcu5afp_5c5V7Ltz-PhX4_7pHK4_eXJLO1kgZWudUXApPH/exec';
@@ -22783,6 +23388,8 @@ function _normalizeSaveData(){
   // Phase3(藤井さん・建物の整備): 新しいフィールドが無い旧セーブは「未登録・未整備」として扱う(費用・APは消費しない)
   if(G.characters && !G.characters.fujii) G.characters.fujii = { met:false, level:0, notes:[], complete:false };
   _fujiiNormalize();
+  try { _aptExtNormalize(); } catch(e){ console.error('[_aptExtNormalize]', e); }   // Phase4C: 建物の改修(旧セーブには作らない)
+  try { _aptHistNormalize(); } catch(e){ console.error('[_aptHistNormalize]', e); }   // Phase4A: 退去・修繕履歴の整理(旧セーブには記録を作らない)
   // 旧セーブ救済：met=trueだがlastCaseDayが未定義の場合は現在日を設定
   // （lastCaseDay=0のままだとcharReady(30)が起動初日から満たされてしまう）
   if(G.characters){
