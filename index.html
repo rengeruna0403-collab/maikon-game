@@ -1012,10 +1012,16 @@ function aptInitSat(r){
 function aptMoveIn(r, tenant, opts){
   opts = opts || {};
   if(!roomIsLettable(r)) return false;
+  const _listed = !!r.seeking;   // 募集を経た入居か(下で募集中の印を消す前に控える)
   tenant.movedInTotalDays = tenant.movedInTotalDays != null ? tenant.movedInTotalDays : _aptTd();
   r.tenant = tenant;
   r.seeking = false; r.seekSince = null; r.lastApplyDay = null; r.nt = null;
-  r.satisfaction = opts.sat != null ? opts.sat : Math.min(100, aptInitSat(r) + aptExtInit(_aptExtBuildingOf(r)));   // 集合ポストを交換済みの建物は、新しい入居者の初期満足度が少し高い
+  const _mb = _aptExtBuildingOf(r);
+  // 募集していない部屋への直接の入居(イベント)で相場を超える賃料が残っていた場合は、プレイヤーが選んだ賃料ではないので新ルールの対象外にする
+  const _direct = !_listed && _mb && r.rent > aptRefRent(_mb, r) * 1.05;
+  const _band = (_mb && !_direct) ? APT_RENT_BANDS[_aptBandIndex(r.rent / aptRefRent(_mb, r))] : APT_RENT_BANDS[1];
+  r.satisfaction = opts.sat != null ? opts.sat : Math.max(0, Math.min(_band.ceil, aptInitSat(r) + aptExtInit(_mb) + _band.init));   // 集合ポストを交換済みの建物は、新しい入居者の初期満足度が少し高い。家賃の区分で増減する
+  if(!_direct) tenant.rc = 1;   // 更新後の契約
   // グレードアップ済みの部屋は、入居7〜21日後に快適さ・感謝のお知らせを1回だけ出す(入居者ごと)
   if(roomGrade(r) === 2 && !tenant.isCharacter && !(opts.noCozy)){ tenant.cozyDay = tenant.movedInTotalDays + 7 + Math.floor(Math.random() * 15); }
   return true;
@@ -1035,6 +1041,9 @@ function onTenantLeft(bi, ri, opt){
   if(kind === 'life'){
     addNews('🚪 ' + t.name + 'が' + b.name + ' ' + r.num + '号室を退去しました（' + (opt.reason || 'ご事情') + '）');
     addStory(t.name + 'が' + b.name + 'を去った。「お世話になりました」と挨拶があった。', 'normal');
+  } else if(kind === 'price'){
+    addNews('🚪 ' + t.name + 'が' + b.name + ' ' + r.num + '号室を退去しました（家賃の負担が大きいため）');
+    addStory(t.name + 'が' + b.name + 'を去った。家賃の負担が理由だった。', 'normal');
   } else if(kind === 'early'){
     addNews('🚪 ' + t.name + 'が' + b.name + ' ' + r.num + '号室を退去した');
     scoreOwner(-2, 'tenant_leave');
@@ -1079,20 +1088,114 @@ function aptInitialStep3Done(){
   return rooms.some(r => r.seeking || (r.tenant && r.tenant.movedInTotalDays != null));
 }
 
+// ═══════════ 家賃ルール(Phase 5A): 参考賃料との比で5区分 ═══════════
+// tenant.rc=1 の契約(更新後の入居・値上げ)にだけ、満足度の上限と「家賃が理由の退去」を適用する。更新前からの入居者は、値上げするまで対象外。
+const APT_RENT_CAP = 1.35;                  // 募集・値上げの上限(参考賃料比)
+const APT_RENT_START_TD = 91;               // ゲーム開始日(第1年4月1日)。入居日が分からない初期入居者の起算日
+const APT_RAISE_LOCK_DAYS = 360;            // 値上げは入居・前回の値上げから1年後
+const APT_RENT_BANDS = [
+  // max=比の上限 f=申込確率の倍率 rescue=申込の保証日数 init=入居時の満足度 ceil=満足度の上限 q=家賃が理由の退去(毎月)
+  { max:0.95,     f:1.2,  rescue:5,  init:5,   ceil:100, q:0,     name:'割安' },
+  { max:1.05,     f:1.0,  rescue:5,  init:0,   ceil:100, q:0,     name:'相場' },
+  { max:1.15,     f:0.35, rescue:20, init:-5,  ceil:80,  q:0.015, name:'やや高め' },
+  { max:1.25,     f:0.12, rescue:0,  init:-10, ceil:70,  q:0.05,  name:'高め' },
+  { max:Infinity, f:0.04, rescue:0,  init:-15, ceil:60,  q:0.12,  name:'かなり高め' }
+];
+function _aptBandIndex(ratio){ return APT_RENT_BANDS.findIndex(x => ratio <= x.max + 1e-9); }
+function aptRentCap(b, r){ return Math.min(120000, Math.floor(aptRefRent(b, r) * APT_RENT_CAP / 1000 + 1e-6) * 1000); }
+// 値上げできるまでの日数(0=できる)
+function aptRaiseLock(r){
+  const t = r && r.tenant;
+  if(!t) return 0;
+  const moved = Number.isFinite(t.movedInTotalDays) ? t.movedInTotalDays : APT_RENT_START_TD;
+  const from = (t.raise && Number.isFinite(t.raise.td)) ? Math.max(moved, t.raise.td) : moved;
+  return Math.max(0, from + APT_RAISE_LOCK_DAYS - _aptTd());
+}
+// 値上げで下がる満足度: 相場(1.05倍)までの部分はゆるやかに、超える部分は大きく
+function aptRaiseSatDrop(ref, from, to){
+  const a = from / ref, z = to / ref, line = 1.05;
+  const low = Math.max(0, Math.min(z, line) - a), high = Math.max(0, z - Math.max(a, line));
+  return Math.round(low * 40 + high * 160);
+}
+// 値上げの反映。部屋の画面の値上げと、資金危機の値上げで同じ処理を使う
+function _aptApplyRaise(b, r, next){
+  const old = r.rent, ref = aptRefRent(b, r);
+  r.rent = next;
+  if(r.tenant){   // 空室・募集中の部屋の賃料変更では、満足度は変えない
+    r.satisfaction = Math.max(0, r.satisfaction - aptRaiseSatDrop(ref, old, next));
+    r.tenant.rc = 1; r.tenant.raise = { td:_aptTd(), size:(next - old) / ref };
+  }
+}
+// 資金危機の値上げの対象。条件は部屋の画面の値上げと同じ(1年の制限・参考賃料の1.35倍・家賃が理由の退去予告中は不可)。
+// 収入が増える入居中の部屋だけを数える
+function aptRaisePlan(){
+  const list = [], skip = { locked:0, cap:0, notice:0, vacant:0, sale:0 };
+  let wait = null;   // 1年の制限が明けるまで、いちばん短い日数
+  (G.buildings || []).forEach(b => (b.rooms || []).forEach(r => {
+    if(!r.tenant){ skip.vacant++; return; }
+    if(b.sale){ skip.sale++; return; }
+    if(r.nt && r.nt.price){ skip.notice++; return; }
+    const lock = aptRaiseLock(r);
+    if(lock > 0){ skip.locked++; wait = wait === null ? lock : Math.min(wait, lock); return; }
+    const to = Math.min(r.rent + 5000, aptRentCap(b, r));
+    if(!(to > r.rent)){ skip.cap++; return; }
+    const ref = aptRefRent(b, r);
+    const sat = Math.max(0, Math.round(r.satisfaction) - aptRaiseSatDrop(ref, r.rent, to));
+    list.push({ b, r, from:r.rent, to, satFrom:Math.round(r.satisfaction), satTo:sat,
+      risk: !r.tenant.isCharacter && (APT_RENT_BANDS[_aptBandIndex(to / ref)].q > 0 || sat < 45), leaving: !!r.nt });
+  }));
+  return { list, skip, wait, total: list.reduce((s, x) => s + (x.to - x.from), 0) };
+}
+// 対象が0室の理由
+function aptRaiseNoneReason(p){
+  const why = [];
+  if(p.skip.locked) why.push('入居・前回の値上げから1年以内 ' + p.skip.locked + '室（いちばん早くて、あと' + p.wait + '日）');
+  if(p.skip.cap) why.push('参考賃料の1.35倍の上限 ' + p.skip.cap + '室');
+  if(p.skip.notice) why.push('家賃が理由の退去予告中 ' + p.skip.notice + '室');
+  if(p.skip.sale) why.push('売却の手続き中の建物 ' + p.skip.sale + '室');
+  return why.length ? why.join('／') : '入居中の部屋がありません';
+}
+// 家賃が理由の退去(毎月の確率)。相場までは0。値上げ後1年は、値上げ幅(参考賃料比)に応じて高くなる
+function aptRentLeaveChance(b, r){
+  const t = r && r.tenant;
+  if(!t || !t.rc || t.isCharacter) return 0;
+  const ref = aptRefRent(b, r), band = APT_RENT_BANDS[_aptBandIndex(r.rent / ref)];
+  if(!band.q) return 0;
+  const td = _aptTd();
+  const raised = (t.raise && td - t.raise.td < APT_RAISE_LOCK_DAYS && t.raise.size > 0) ? t.raise : null;
+  const since = raised ? raised.td : (Number.isFinite(t.movedInTotalDays) ? t.movedInTotalDays : APT_RENT_START_TD);
+  if(td - since < (raised ? 30 : 90)) return 0;   // 入居から3か月・値上げから1か月は起きない
+  return Math.min(0.5, band.q * (raised ? Math.min(3, 1 + raised.size * 10) : 1));
+}
+function _aptRentLeaveRoll(b, bi, r){
+  const t = r.tenant, td = _aptTd();
+  if(!t || r.nt || td < (r._departureHoldUntil || 0)) return;
+  if(t.rc){   // 満足度の上限: 超えていれば毎月5ずつ下がる
+    const ceil = APT_RENT_BANDS[_aptBandIndex(r.rent / aptRefRent(b, r))].ceil;
+    if(!t.isCharacter && r.satisfaction > ceil) r.satisfaction = Math.max(ceil, r.satisfaction - 5);
+  }
+  const p = aptRentLeaveChance(b, r);
+  if(!(p > 0) || Math.random() >= p) return;
+  const leaveDay = td + 14;
+  r.nt = { leaveDay, reason:'家賃の負担が大きいため', price:true };
+  addNews('📮 ' + t.name + 'さん（' + r.num + '号室）が家賃の負担が大きいため、' + _aptDateLabel(leaveDay) + 'ごろ退去される予定です。部屋の画面で家賃を下げると引き止められます');
+  notify('📮 ' + r.num + '号室の' + t.name + 'さんから、家賃が理由の退去のお申し出があります', 'warn');
+}
+
 // ── 申込確率(賃料比で変わる)と救済 ──
 function aptApplyInfo(b, r, rent){
   const ref = aptRefRent(b, r), ratio = (rent != null ? rent : r.rent) / ref;
-  const f = ratio <= 0.90 ? 1.2 : ratio <= 1.00 ? 1.0 : ratio <= 1.05 ? 0.75 : ratio <= 1.10 ? 0.5 : ratio <= 1.20 ? 0.25 : 0.08;
+  const band = APT_RENT_BANDS[_aptBandIndex(ratio)], f = band.f;
   const rep = (G.regions && G.regions[0]) ? (G.regions[0].reputation || 0) : 0;
   const base = (rep >= 80 ? 0.40 : rep >= 60 ? 0.35 : 0.30) + aptUpgBaseBonus(b);   // 建物の整備(花壇)による加算は、賃料比の係数をかける前・上限+0.02
   const p = Math.min(0.9, base * f);
-  const cap = ratio <= 1.05 ? 5 : ratio <= 1.15 ? 12 : 0;   // 救済: この日数が空いたら申込を1件発生させる(0=救済なし)
+  const cap = band.rescue;   // 救済: この日数が空いたら申込を1件発生させる(0=救済なし)
   const days = cap ? (1 - Math.pow(1 - p, cap)) / p : 1 / p;
   return { ref, ratio, p, cap, days };
 }
 function aptDemandText(b, r, rent){
   const i = aptApplyInfo(b, r, rent), d = Math.round(i.days);
-  const lv = i.ratio <= 1.00 ? '申込が届きやすい' : i.ratio <= 1.05 ? '申込がやや届きにくい' : i.ratio <= 1.15 ? '申込が届きにくい' : i.ratio <= 1.20 ? '申込がかなり届きにくい' : '申込はほとんど届かない';
+  const lv = ['申込が届きやすい', '申込が届きやすい', '申込が届きにくい', '申込がかなり届きにくい', '申込はほとんど届かない'][_aptBandIndex(i.ratio)];
   return lv + '（目安：約' + (d > 30 ? '30日以上' : d + '日') + '）';
 }
 
@@ -1106,6 +1209,7 @@ function aptApplyOrder(bi, ri, plan, left){
   const td = _aptTd();
   Object.assign(r.rw, { plan, cost:o.cost, paid:true, orderDay:td, endDay:td + o.days, newGrade:o.grade, newSkip:o.skip });
   r.rs = 'work';
+  _aptLedgerSpend(bi, 'restore', o.cost, r.num + '号室 ' + o.label);
   addNews('🔧 ' + b.name + ' ' + r.num + '号室の' + o.label + 'を発注（' + _aptYen(o.cost) + '・' + o.days + '日間）');
   addStory(b.name + ' ' + r.num + '号室の原状回復を発注した（' + o.label + '）。', 'normal');
   return o;
@@ -1166,7 +1270,7 @@ function _aptLogLeave(r, t, kind, reason, td){
   const last = r.lv[r.lv.length - 1];
   if(last && last.td === td && last.name === t.name) return;   // 同じ退去を二重に記録しない
   r.lv.push({
-    td, kind: (kind === 'life' || kind === 'early' || kind === 'unhappy') ? kind : 'early', name: String(t.name || ''),
+    td, kind: (kind === 'life' || kind === 'early' || kind === 'unhappy' || kind === 'price') ? kind : 'early', name: String(t.name || ''),
     reason: reason ? String(reason) : null,
     stay: Number.isFinite(t.movedInTotalDays) ? Math.max(0, td - t.movedInTotalDays) : null,
     sat: Number.isFinite(r.satisfaction) ? Math.round(r.satisfaction) : null,
@@ -1192,7 +1296,7 @@ function _aptHistNormalize(){
   (G.buildings || []).forEach(b => (b.rooms || []).forEach(r => {
     if(r.lv !== undefined){
       if(!Array.isArray(r.lv)) delete r.lv;
-      else { r.lv = r.lv.filter(e => e && typeof e === 'object' && Number.isFinite(e.td) && (e.kind === 'life' || e.kind === 'early' || e.kind === 'unhappy')).slice(-APT_LV_MAX); if(!r.lv.length) delete r.lv; }
+      else { r.lv = r.lv.filter(e => e && typeof e === 'object' && Number.isFinite(e.td) && (e.kind === 'life' || e.kind === 'early' || e.kind === 'unhappy' || e.kind === 'price')).slice(-APT_LV_MAX); if(!r.lv.length) delete r.lv; }
     }
     if(r.rh !== undefined){
       if(!Array.isArray(r.rh)) delete r.rh;
@@ -1213,6 +1317,7 @@ function _aptSpanLabel(days){   // 日数→「約N か月」「約N年Mか月�
 function _aptLeaveLabel(e){
   if(e.kind === 'life') return e.reason ? e.reason : 'ご事情による退去';
   if(e.kind === 'unhappy') return '満足度の低下による退去';
+  if(e.kind === 'price') return '家賃の負担が大きいため';
   return '退去のお申し出';
 }
 function _aptHistRow(icon, head, sub){
@@ -1265,6 +1370,7 @@ function _aptFujiiNote(r){
   if(lv && room > 0){
     const call = _aptEsc(_aptCallName(lv.name || '入居者')), stay = Number.isFinite(lv.stay) ? _aptSpanLabel(lv.stay) : null;
     if(lv.kind === 'life') out.push(call + 'は' + (stay ? stay + 'お住まいで、' : '') + _aptEsc(lv.reason || 'ご事情') + '、退去されました。');
+    else if(lv.kind === 'price') out.push(call + 'は' + (stay ? stay + 'お住まいで、' : '') + '家賃の負担が大きいとのことで、退去されました。');
     else if(lv.kind === 'unhappy') out.push(call + 'は' + (stay ? stay + 'お住まいでしたが、' : '、') + '退去の前は、あまりご満足いただけていなかったようです。');
     else out.push(call + 'は' + (stay ? stay + 'お住まいで、' : '') + 'お申し出を受けての退去でした。');
     room--;
@@ -1663,17 +1769,20 @@ function _aptNaturalLeaveRoll(b, bi, r, ri){
   notify('📮 ' + r.num + '号室の' + t.name + 'さんが、' + _aptDateLabel(leaveDay) + 'ごろ退去予定です', 'warn');
 }
 function aptMonthlyRoom(b, bi, r, ri){   // monthlyTick から部屋ごとに呼ぶ(入居中の部屋のみ)
-  _aptNaturalLeaveRoll(b, bi, r, ri);
+  _aptNaturalLeaveRoll(b, bi, r, ri);   // 生活上の退去(確率は変えない)
   if(r.tenant) _aptPositiveRoll(b, bi, r, ri);
+  if(r.tenant) _aptRentLeaveRoll(b, bi, r);
 }
 // ── 日次: 退去予告の実行・工事完了・修繕報告・初回感謝 ──
 function aptDailyTick(){
   if(!G.started || !G.buildings) return;
   const td = _aptTd();
+  try { _aptSaleTick(td); } catch(e){ console.error('[aptDailyTick] sale:', e); }   // 通常の売却の引き渡し
   G.buildings.forEach((b, bi) => (b.rooms || []).forEach((r, ri) => {
     if(r.nt){
       if(!r.tenant) r.nt = null;
-      else if(td >= r.nt.leaveDay) onTenantLeft(bi, ri, { kind:'life', reason:r.nt.reason });
+      else if(r.nt.price && r.rent <= aptRefRent(b, r) * 1.05){ r.nt = null; addNews('🤝 ' + r.tenant.name + 'さん（' + r.num + '号室）が、引き続き住んでくださることになりました'); }
+      else if(td >= r.nt.leaveDay) onTenantLeft(bi, ri, { kind:r.nt.price ? 'price' : 'life', reason:r.nt.reason });
     }
     if(r.rs === 'work'){
       if(!r.rw || !Number.isFinite(r.rw.endDay) || td >= r.rw.endDay) _aptFinishRepair(b, bi, r, ri);
@@ -1737,6 +1846,138 @@ function aptUpgBaseBonus(b){
   return Math.min(APT_EXT_BASE_CAP, Math.min(APT_UPG_BASE_CAP, s) + aptExtBase(b));   // 整備(花壇)は従来どおり上限+0.02。建物の改修を加えた合計の上限は+0.06
 }
 function aptUpgOffered(key){ return Number.isFinite(_fujiiP()[key + 'Offered']); }
+// ═══════════ 物件別収支(Phase 5A) ═══════════
+// b.ledger = { since:{td,y,m,d}, cur:月の記録, months:[締めた月(直近24か月)], years:{ 年:年の合計 } }。お金は動かさない控えで、記録を始める前の収支は作らない。
+const APT_LEDGER_MONTHS = 24;
+const APT_LEDGER_KEYS = ['rent','maint','repair','restore','invest','occ','rooms','days'];
+let _aptLedgerUI = { open:false, tab:'month', idx:null };
+function _aptLedgerEmpty(){ const e = { items:[] }; APT_LEDGER_KEYS.forEach(k => e[k] = 0); return e; }
+function _aptLedgerOf(owner){
+  if(!owner) return null;
+  if(!owner.ledger || typeof owner.ledger !== 'object') owner.ledger = { since:{ td:_aptTd(), y:G.year, m:G.month, d:G.day }, cur:_aptLedgerEmpty(), months:[], years:{} };
+  return owner.ledger;
+}
+// 支出の記録。bi が建物でなければ「共通」(G)へ
+function _aptLedgerSpend(bi, cat, amount, label){
+  if(!(amount > 0)) return;
+  const L = _aptLedgerOf(Number.isInteger(bi) && G.buildings[bi] ? G.buildings[bi] : G);
+  L.cur[cat] += amount;
+  L.cur.items.push({ d:G.day, cat, label:String(label || ''), amt:amount });
+}
+function _aptLedgerDay(){   // 日送りのたびに、calcDailyRevenue と同じ式で建物ごとに控える
+  if(!G.started) return;
+  G.buildings.forEach(b => {
+    const L = _aptLedgerOf(b), occ = b.rooms.filter(r => r.tenant);
+    occ.forEach(r => L.cur.rent += Math.round(r.rent / 30));
+    L.cur.maint += Math.round(aptMaint(b) / 30);
+    L.cur.occ += occ.length; L.cur.rooms += b.rooms.length; L.cur.days += 1;
+  });
+}
+// 月末処理(決算と同じ区切り)で月を締める。この時点の G.month は翌月
+function _aptLedgerClose(){
+  const m = G.month === 1 ? 12 : G.month - 1, y = G.month === 1 ? G.year - 1 : G.year;
+  [G, ...G.buildings].forEach(o => {
+    const L = o.ledger;
+    if(!L) return;
+    const e = L.cur;
+    if(e.days > 0 || e.items.length){
+      e.y = y; e.m = m;
+      if(L.since && L.since.y === y && L.since.m === m && L.since.d > 1) e.partial = L.since.d;
+      L.months.push(e);
+      while(L.months.length > APT_LEDGER_MONTHS) L.months.shift();
+      const Y = L.years[y] || (L.years[y] = { months:0 });
+      APT_LEDGER_KEYS.forEach(k => Y[k] = (Y[k] || 0) + e[k]);
+      Y.months += 1;
+    }
+    L.cur = _aptLedgerEmpty();
+  });
+}
+function _aptLedgerNormalize(){   // 読み込み時: 壊れた記録は捨てる。過去分は作らない
+  [G, ...(G.buildings || [])].forEach(o => {
+    if(!o || o.ledger === undefined) return;
+    const L = o.ledger;
+    if(!L || typeof L !== 'object' || !L.cur || !Array.isArray(L.months) || !L.years){ delete o.ledger; return; }
+    [L.cur, ...L.months].forEach(e => { APT_LEDGER_KEYS.forEach(k => e[k] = safeNumber(e[k], 0)); if(!Array.isArray(e.items)) e.items = []; });
+  });
+  if(G.started) (G.buildings || []).forEach(b => _aptLedgerOf(b));   // 旧セーブは読み込んだ日から記録する
+}
+function _aptPl(e){ return e.rent - e.maint - e.repair - e.restore; }
+function _aptSigned(v){ return (v > 0 ? '+' : v < 0 ? '−' : '±') + '¥' + Math.abs(Math.round(v)).toLocaleString(); }
+function _aptMan(v){ const x = Math.round(Math.abs(v) / 1000) / 10; return (v < 0 ? '−' : '') + '¥' + x.toLocaleString() + '万'; }
+function _aptLgRow(label, val, opt){
+  opt = opt || {};
+  return '<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline;padding:' + (opt.sub ? '2px 0 2px 12px' : '6px 0') + ';border-bottom:1px solid var(--border);' +
+    'font-size:' + (opt.sub ? '12px' : opt.strong ? '15px' : '13px') + ';font-weight:' + (opt.strong ? '700' : '400') + ';color:' + (opt.sub ? 'var(--muted)' : 'var(--text)') + '">' +
+    '<span style="min-width:0">' + label + '</span><span style="white-space:nowrap;font-weight:700;color:' + (opt.color || 'inherit') + '">' + val + '</span></div>';
+}
+function _aptOut(v){ return v > 0 ? '−¥' + v.toLocaleString() : '¥0'; }
+function aptLedgerToggle(){ _aptLedgerUI.open = !_aptLedgerUI.open; _aptLedgerUI.idx = null; renderTab(); }
+function aptLedgerTab(t){ _aptLedgerUI.tab = t; renderTab(); }
+function aptLedgerMove(d){ const b = G.buildings[G.selBuilding], L = b && b.ledger; if(!L) return; const n = L.months.length; _aptLedgerUI.idx = Math.max(0, Math.min(n, (_aptLedgerUI.idx == null ? n : _aptLedgerUI.idx) + d)); renderTab(); }
+function _aptLedgerMonthHtml(L){
+  const list = L.months.concat([L.cur]), n = L.months.length;
+  const i = _aptLedgerUI.idx == null ? n : Math.max(0, Math.min(n, _aptLedgerUI.idx));
+  const e = list[i], cur = i === n, pl = _aptPl(e);
+  const title = cur ? G.month + '月(今月・途中)' : '第' + e.y + '年 ' + e.m + '月' + (e.partial ? '(' + e.partial + '日から記録)' : '');
+  const nav = (d, t, on) => '<button type="button" onclick="aptLedgerMove(' + d + ')"' + (on ? '' : ' disabled') + ' style="border:none;background:none;min-width:44px;min-height:40px;font-size:15px;color:' + (on ? 'var(--gr3)' : 'var(--border)') + '">' + t + '</button>';
+  const items = cat => e.items.filter(x => x.cat === cat).map(x => _aptLgRow(_aptEsc(x.label), _aptOut(x.amt), { sub:true })).join('');
+  return '<div style="display:flex;justify-content:center;align-items:center;gap:6px">' + nav(-1, '◀', i > 0) + '<span style="font-size:12px;color:var(--muted)">' + title + '</span>' + nav(1, '▶', i < n) + '</div>' +
+    _aptLgRow('家賃収入' + (cur ? '<span style="font-size:11px;color:var(--muted)">(月末に入金)</span>' : ''), '¥' + e.rent.toLocaleString()) +
+    _aptLgRow('維持費', _aptOut(e.maint)) +
+    _aptLgRow('修繕費', _aptOut(e.repair)) + items('repair') +
+    _aptLgRow('原状回復費', _aptOut(e.restore)) + items('restore') +
+    _aptLgRow('経営の損益', _aptSigned(pl), { strong:true, color:pl >= 0 ? 'var(--gr)' : 'var(--orange)' }) +
+    _aptLgRow('投資(整備・改修・購入)', _aptOut(e.invest)) + items('invest') +
+    _aptLgRow('現金収支', _aptSigned(pl - e.invest), { strong:true, color:pl - e.invest >= 0 ? 'var(--gr)' : 'var(--orange)' });
+}
+function _aptLedgerYearHtml(L){
+  const years = {};
+  Object.keys(L.years).forEach(y => years[y] = Object.assign({}, L.years[y]));
+  if(L.cur.days > 0 || L.cur.items.length){   // 今月の途中分も、今年の列に含める
+    const Y = years[G.year] || (years[G.year] = { months:0 });
+    APT_LEDGER_KEYS.forEach(k => Y[k] = (Y[k] || 0) + L.cur[k]); Y.partialNow = true;
+  }
+  const keys = Object.keys(years).map(Number).sort((a, b) => a - b).slice(-2);
+  if(!keys.length) return '<div style="font-size:12px;color:var(--muted);padding:8px 0">まだ記録がありません。</div>';
+  const td = (v, o) => '<td style="text-align:right;padding:5px 0 5px 8px;border-bottom:1px solid var(--border);white-space:nowrap;' + (o || '') + '">' + v + '</td>';
+  const row = (label, f, strong) => '<tr style="font-weight:' + (strong ? '700' : '400') + '"><td style="padding:5px 0;border-bottom:1px solid var(--border)">' + label + '</td>' + keys.map(k => td(f(years[k]))).join('') + '</tr>';
+  const pl = e => _aptPl(e), col = v => '<span style="color:' + (v >= 0 ? 'var(--gr)' : 'var(--orange)') + '">' + _aptMan(v) + '</span>';
+  const head = k => { const Y = years[k]; return '第' + k + '年<div style="font-size:10px;font-weight:400">' + (Y.partialNow ? (Y.months ? Y.months + 'か月+今月' : '今月のみ') : Y.months + 'か月分') + '</div>'; };
+  return '<table style="width:100%;border-collapse:collapse;font-size:12px"><tr><td style="border-bottom:1px solid var(--border)"></td>' + keys.map(k => td(head(k), 'color:var(--muted);vertical-align:bottom')).join('') + '</tr>' +
+    row('家賃収入', e => _aptMan(e.rent)) + row('維持費', e => _aptMan(-e.maint)) + row('修繕費', e => _aptMan(-e.repair)) + row('原状回復費', e => _aptMan(-e.restore)) +
+    row('経営の損益', e => col(pl(e)), true) + row('投資', e => _aptMan(-e.invest)) + row('現金収支', e => col(pl(e) - e.invest), true) +
+    row('平均入居率', e => e.rooms > 0 ? Math.round(e.occ / e.rooms * 100) + '%' : '—') + '</table>';
+}
+function _aptLedgerChart(L){   // 直近6か月の経営の損益。記録のない月は「記録なし」(推測で埋めない)
+  const now = (G.year - 1) * 12 + G.month - 1, since = L.since ? (L.since.y - 1) * 12 + L.since.m - 1 : now;
+  const slots = [];
+  for(let k = now - 6; k < now; k++){
+    const y = Math.floor(k / 12) + 1, m = ((k % 12) + 12) % 12 + 1;
+    const e = L.months.find(x => x.y === y && x.m === m);
+    if(k >= 3) slots.push({ m, e, none:!e && k <= since });
+  }
+  if(!slots.some(x => x.e)) return '<div style="font-size:11px;color:var(--muted);padding:6px 0">月の記録は、月末に締めると表示されます(' + (L.since ? '第' + L.since.y + '年' + L.since.m + '月' + L.since.d + '日から記録' : '') + ')。</div>';
+  const max = Math.max(1, ...slots.map(x => x.e ? Math.abs(_aptPl(x.e)) : 0));
+  return '<div style="font-size:12px;color:var(--muted);margin:8px 0 4px">経営の損益(直近' + slots.length + 'か月)</div><div style="display:flex;gap:4px;align-items:flex-end;height:78px">' + slots.map(x => {
+    if(!x.e) return '<div style="flex:1;text-align:center;font-size:10px;color:var(--muted)">' + (x.none ? '記録なし' : '—') + '<div style="height:26px;border-radius:4px 4px 0 0;background:repeating-linear-gradient(45deg,#eef0ec,#eef0ec 4px,#e2e6de 4px,#e2e6de 8px)"></div>' + x.m + '月</div>';
+    const v = _aptPl(x.e);
+    return '<div style="flex:1;text-align:center;font-size:10px;color:var(--muted)"><span style="color:' + (v >= 0 ? 'var(--gr)' : 'var(--orange)') + ';font-weight:700">' + (v > 0 ? '+' : v < 0 ? '−' : '') + (Math.round(Math.abs(v) / 1000) / 10) + '万' + (x.e.partial ? '*' : '') + '</span>' +
+      '<div style="height:' + Math.max(3, Math.round(Math.abs(v) / max * 44)) + 'px;border-radius:4px 4px 0 0;background:' + (v >= 0 ? 'var(--gr)' : 'var(--orange)') + '"></div>' + x.m + '月</div>';
+  }).join('') + '</div>' + (slots.some(x => x.e && x.e.partial) ? '<div style="font-size:10px;color:var(--muted)">* 途中の日から記録した月です。</div>' : '');
+}
+function _renderAptLedgerCard(bi, b){
+  if(!G.started) return '';
+  const L = _aptLedgerOf(b), e = L.cur, pl = _aptPl(e), open = _aptLedgerUI.open;
+  const tab = (k, t) => '<button type="button" onclick="aptLedgerTab(\'' + k + '\')" style="flex:1;border:none;border-radius:99px;min-height:36px;font-size:13px;font-weight:700;background:' + (_aptLedgerUI.tab === k ? '#fff' : 'transparent') + ';color:' + (_aptLedgerUI.tab === k ? 'var(--text)' : 'var(--muted)') + '">' + t + '</button>';
+  const summary = _aptLgRow('家賃収入<span style="font-size:11px;color:var(--muted)">(月末に入金)</span>', '¥' + e.rent.toLocaleString()) + _aptLgRow('維持費', _aptOut(e.maint)) + _aptLgRow('修繕費', _aptOut(e.repair)) + _aptLgRow('原状回復費', _aptOut(e.restore)) +
+    _aptLgRow('経営の損益', _aptSigned(pl), { strong:true, color:pl >= 0 ? 'var(--gr)' : 'var(--orange)' });
+  const common = G.ledger && G.ledger.cur ? G.ledger.cur.items : [];
+  const detail = '<div style="display:flex;background:var(--bg2);border-radius:99px;padding:3px;margin-bottom:4px">' + tab('month', '月次') + tab('year', '年間') + '</div>' +
+    (_aptLedgerUI.tab === 'year' ? _aptLedgerYearHtml(L) : _aptLedgerMonthHtml(L) + _aptLedgerChart(L)) +
+    (common.length ? '<div style="font-size:11px;color:var(--muted);margin-top:8px">建物を特定できない今月の支出: ' + common.map(x => _aptEsc(x.label) + ' ' + _aptOut(x.amt)).join('、') + '</div>' : '');
+  return '<div class="card" id="apt-ledger-card"><div class="card-ttl">📒 この物件の収支(' + G.month + '月)</div>' + (open ? detail : summary) +
+    '<div style="text-align:center"><button type="button" onclick="aptLedgerToggle()" style="border:none;background:none;color:var(--gr3);font-size:13px;font-weight:700;padding:8px 10px;cursor:pointer;min-height:40px">' + (open ? '閉じる ▴' : '詳しく見る ▾') + '</button></div></div>';
+}
 function _fujiiNormalize(){
   try {
     _fujiiP();
@@ -1817,13 +2058,14 @@ function _fujiiTargetBi(){
   const i = bs.findIndex(b => _isStoreAptBuilding(b));
   return i >= 0 ? i : (bs.length ? 0 : -1);
 }
+function _fujiiCaseId(base, b){ return _isStoreAptBuilding(b) ? base : base + '_b' + b.id; }   // 桜橋ハイツは従来のID
 function _fujiiUpgCase(key, bi){
-  const b = G.buildings[bi], def = APT_UPG[key], pre = G.buildings.length > 1 ? b.name + ' ' : '';
+  const b = G.buildings[bi], def = APT_UPG[key], multi = G.buildings.length > 1, pre = multi ? b.name + ' ' : '';
   const body = key === 'led'
     ? '管理会社の藤井さんから、ご提案が届きました。\n\n「共用部の照明、そろそろ見直してみませんか？ お店のこともあるでしょうし、無理のないタイミングで大丈夫ですよ」'
     : '管理会社の藤井さんから、ご提案が届きました。\n\n「入口のわきに、花壇をつくってみませんか？ 帰ってくるのが、ちょっと楽しみになりますよ。急がなくて大丈夫ですからね」';
-  return { id:'chr_fujii_' + key, repeatable:false, domain:'landlord', sender:'管理会社（藤井）', icon:def.icon, apCost:0, expireDays:45, category:'mgmt', _noPend:true, _fujiiUpg:{ key, bi },
-    title: pre + (key === 'led' ? '入口まわりの照明について' : '入口に花壇をつくりませんか'), body: body.replace(/\n/g, '<br>'),
+  return { id:_fujiiCaseId('chr_fujii_' + key, b), repeatable:false, domain:'landlord', sender:'管理会社（藤井）', icon:def.icon, apCost:0, expireDays:45, category:'mgmt', _noPend:true, _fujiiUpg:{ key, bi },
+    title: pre + (key === 'led' ? '入口まわりの照明について' : '入口に花壇をつくりませんか'), body: body.replace(/\n/g, '<br>') + (multi ? '<br><br>対象の建物：' + b.name : ''),
     choices:[
       { label:'建物の整備を見る', cost:0, noAP:true, effects:{ aptUpgOpen:{ bi, key } }, label2:'決めるのは、あとからでも大丈夫', storyTag:'' },
       { label:'今は保留する', cost:0, noAP:true, effects:{}, label2:'あとから「建物の整備」でできます', storyTag:'' } ] };
@@ -1846,7 +2088,8 @@ function _fujiiTick(td){
     return;
   }
   if(P.metTd == null || td - P.metTd < 7) return;
-  if(G.cases.some(c => c && c._fujiiUpg && !c.resolved)) return;
+  _fujiiDropSaleOffers();
+  if(G.cases.some(c => c && (c._fujiiUpg || c._fujiiExt) && !c.resolved)) return;   // 建物の提案は、同時に1件まで
   let key = null, overdue = false;
   if(P.ledOffered == null && day >= 32){ key = 'led'; overdue = day > 60; }
   else if(P.ledOffered != null && P.plantOffered == null && day >= 50 && td - P.ledOffered >= 14){ key = 'plant'; overdue = day > 75; }
@@ -1867,6 +2110,7 @@ function aptBuyUpgrade(bi, key){
   const b = (G.buildings || [])[bi], def = APT_UPG[key];
   if(!G.started || !b || !def || !aptUpgOffered(key)) return false;
   if(aptHasUpg(b, key)){ notify('この設備は整備済みです', 'warn'); return false; }
+  if(b.sale){ notify('売却の手続き中は整備を発注できません', 'warn'); return false; }
   if(G.money < def.cost){ notify('資金が足りません', 'warn'); return false; }
   if(G.ap < def.ap){ notify('🍚 APが足りないため整備できません（AP残 ' + G.ap + '／必要 ' + def.ap + '）', 'warn'); return false; }
   _aptUpgBusy = true;
@@ -1874,6 +2118,7 @@ function aptBuyUpgrade(bi, key){
     const bfMoney = G.money, bfAp = G.ap;
     if(!useAP(def.ap, '建物の整備')) return false;
     G.money -= def.cost;
+    _aptLedgerSpend(bi, 'invest', def.cost, def.name);
     const td = _aptTd();
     if(!b.upg || typeof b.upg !== 'object') b.upg = {};
     b.upg[key] = { td, thanks:'pending', thanksDay: td + def.thanksMin + Math.floor(Math.random() * (def.thanksMax - def.thanksMin + 1)) };
@@ -1909,9 +2154,20 @@ function _aptRefreshLightCases(bi){   // 整備の購入時、その建物宛て
     if(c._fbi === bi || (c._fbi == null && G.buildings.length === 1)) _aptLightRepairVariant(c, b);   // 対象建物が未設定の古い案件は、建物が1つのときだけ対象にする
   });
 }
+// 防犯の案件。追加物件があるときは、生成時に対象の建物を決める(どの建物も同じ確率)。
+// 共用入口を改修済みの建物に当たった分は半分の確率で起きなかったことにする(ほかの建物や、ほかの防犯案件には振り替えない)
+const APT_SECURITY_IDS = new Set(['common_suspicious', 'security_camera']);
+function _aptBindSecurity(c){
+  const bs = G.buildings || [];
+  if(!c || !APT_SECURITY_IDS.has(c.id) || bs.length < 2) return c;
+  const bi = Math.floor(Math.random() * bs.length), f = _aptExtCaseFactor(bs[bi], c.id);
+  if(f < 1 && Math.random() >= f) return null;
+  return Object.assign({}, c, { _fbi:bi, title:bs[bi].name + ' ' + c.title });
+}
 function _aptLightWeight(id){   // 週次の案件選択の重み: 建物ごとの係数の平均(整備済みは係数、未整備は1)
   const f = APT_LIGHT_FACTOR[id];
   if(!G.buildings || !G.buildings.length) return 1;
+  if(APT_SECURITY_IDS.has(id) && G.buildings.length > 1) return 1;   // 複数物件では、建物を決めたあとで減らす(_aptBindSecurity)
   let s = 0; G.buildings.forEach(b => { s += (f && aptHasUpg(b, 'led') ? f : 1) * _aptExtCaseFactor(b, id); });   // 防犯設備を伴う共用入口の改修を済ませた建物は、不審者・防犯カメラ要望の案件が選ばれにくい
   return s / G.buildings.length;
 }
@@ -2142,11 +2398,22 @@ function _aptExtCaseFactor(b, id){   // 完成した改修が、その案件の�
 function aptMonthlyDecay(b, r){
   return Math.max(0, [1.0, 0.5, 0.2][roomGrade(r)] - (aptHasUpg(b, 'led') ? APT_UPG.led.decayEase : 0) - aptExtEase(b));
 }
+// 改修の対象: 桜橋ハイツと追加物件(4室・8室)
+function _isExtAptBuilding(b){ return _isStoreAptBuilding(b) || _isSmallAptBuilding(b); }
+// 建物ごとの改修の内容。看板と共用入口は建物に1つなので同じ。ポスト・手すり・外壁は、費用と工期を部屋数に合わせる(6室=APT_EXT のまま)
+const APT_EXT_SCALED = { mail:1, rail:1, paint:1 };
+function aptExtDef(b, key){
+  const d = APT_EXT[key];
+  if(!d || !APT_EXT_SCALED[key] || !_isSmallAptBuilding(b)) return d;
+  const n = b.rooms.length;
+  return Object.assign({}, d, { cost:Math.round(d.cost * n / 6 / 10000) * 10000, days:Math.ceil(d.days * n / 6) });
+}
 function _aptExtBuildingOf(r){ return (G.buildings || []).find(bb => bb && bb.rooms && bb.rooms.includes(r)) || null; }
 function _aptExtBlock(b, key){   // プレイヤー自身の発注条件(提案の条件とは別)。null=発注できる
-  const d = APT_EXT[key];
+  const d = aptExtDef(b, key);
+  if(b.sale) return { code:'sale', text:'売却の手続き中は発注できません' };
   if(aptExtHas(b, key)) return { code:'done', text:'完成しています' };
-  if(aptExtWorking(b)) return { code:'busy', text:'工事中は、ほかの改修を発注できません' };
+  if(aptExtWorking(b)) return { code:'busy', text:'この建物は工事中のため、発注できません' };
   if(G.money < d.cost) return { code:'money', text:'資金が足りません（あと' + _aptYen(d.cost - G.money) + '）' };
   if(G.ap < d.ap) return { code:'ap', text:'APが足りません（あと' + (d.ap - G.ap) + '）' };
   return null;
@@ -2159,7 +2426,7 @@ function _aptExtNormalize(){
       Object.keys(b.ext).forEach(k => {
         const e = b.ext[k];
         if(!APT_EXT[k] || !e || typeof e !== 'object' || (e.st !== 'work' && e.st !== 'done') || !Number.isFinite(e.od)){ delete b.ext[k]; return; }
-        if(!Number.isFinite(e.ed) || e.ed < e.od) e.ed = e.od + APT_EXT[k].days;
+        if(!Number.isFinite(e.ed) || e.ed < e.od) e.ed = e.od + aptExtDef(b, k).days;
         if(e.st === 'done'){
           if(!Number.isFinite(e.done)) e.done = e.ed;
           e.fx = 1; e.rep = 1;   // 完了済みの記録は、一度きりの加算・完了報告を二度としない
@@ -2171,8 +2438,17 @@ function _aptExtNormalize(){
       });
       if(!Object.keys(b.ext).length) delete b.ext;
     });
+    (G.buildings || []).forEach(b => {   // 追加物件の提案の記録(建物ごと)
+      if(!b) return;
+      [['extOffered', APT_EXT], ['upgOffered', APT_UPG]].forEach(([f, defs]) => {
+        if(b[f] === undefined) return;
+        if(!b[f] || typeof b[f] !== 'object' || Array.isArray(b[f])){ delete b[f]; return; }
+        Object.keys(b[f]).forEach(k => { if(!defs[k] || !Number.isFinite(b[f][k])) delete b[f][k]; });
+      });
+    });
     const P = _fujiiP();
     if(!P.extOffered || typeof P.extOffered !== 'object' || Array.isArray(P.extOffered)) P.extOffered = {};
+    if(!Number.isFinite(P.extLastBid)) P.extLastBid = null;
     Object.keys(P.extOffered).forEach(k => { if(!APT_EXT[k] || !Number.isFinite(P.extOffered[k])) delete P.extOffered[k]; });
     if(!Number.isFinite(P.extLastTd)) P.extLastTd = null;
   } catch(e){ console.error('[_aptExtNormalize]', e); }
@@ -2181,22 +2457,23 @@ function _aptExtNormalize(){
 // ── 発注 → 工事 → 完了 ──
 function aptOrderExt(bi, key, color){
   if(_aptUpgBusy) return false;
-  const b = (G.buildings || [])[bi], d = APT_EXT[key];
-  if(!G.started || !b || !d || !_isStoreAptBuilding(b)) return false;
+  const b = (G.buildings || [])[bi], d = b && aptExtDef(b, key);
+  if(!G.started || !b || !d || !_isExtAptBuilding(b)) return false;
   const blk = _aptExtBlock(b, key);
-  if(blk){ notify(blk.code === 'busy' ? '工事中は、ほかの改修を発注できません' : blk.code === 'done' ? 'この改修は完成しています' : blk.text, 'warn'); return false; }
+  if(blk){ notify(blk.code === 'busy' ? 'この建物は工事中のため、ほかの改修を発注できません' : blk.code === 'done' ? 'この改修は完成しています' : blk.text, 'warn'); return false; }
   if(key === 'paint' && !APT_PAINT[color]){ notify('外壁の色を選んでください', 'warn'); return false; }
   _aptUpgBusy = true;
   try {
     const bfMoney = G.money, bfAp = G.ap;
     if(!useAP(d.ap, '建物の改修')) return false;
     G.money -= d.cost;
+    _aptLedgerSpend(bi, 'invest', d.cost, d.name);
     const td = _aptTd();
     if(!b.ext || typeof b.ext !== 'object' || Array.isArray(b.ext)) b.ext = {};
     b.ext[key] = { st:'work', od:td, ed:td + d.days, thanks:'pending' };
     if(key === 'paint') b.ext[key].color = color;
     const P = _fujiiP(); if(!P.extOffered || typeof P.extOffered !== 'object') P.extOffered = {};
-    if(!Number.isFinite(P.extOffered[key])) P.extOffered[key] = td;   // 自分で先に発注した改修は、あとから提案しない
+    if(_isStoreAptBuilding(b) && !Number.isFinite(P.extOffered[key])) P.extOffered[key] = td;   // 自分で先に発注した改修は、あとから提案しない(追加物件は、工事中・完成の状態で判定する)
     const nm = d.name + (key === 'paint' ? '（' + APT_PAINT[color].name + '）' : '');
     addStory(b.name + 'の' + nm + 'を発注した。工事は' + d.days + '日ほどかかる。', 'normal');
     addNews(d.icon + ' ' + b.name + '：' + nm + 'を発注しました（' + d.days + '日間）');
@@ -2224,7 +2501,7 @@ function _aptExtFinish(b, bi, key, td){
   addNews(d.icon + ' ' + b.name + '：' + nm + 'が完了しました');
   addStory(b.name + 'の' + nm + 'が終わった。', 'normal');
   addHistory(d.icon, b.name + ' ' + nm + ' 完了');
-  notify(d.icon + ' ' + nm + 'が完了しました', 'gold');
+  notify(d.icon + ' ' + (G.buildings.length > 1 ? b.name + ' ' : '') + nm + 'が完了しました', 'gold');
   if(!e.rep){   // 完了報告は一度だけ(案件IDと保存フラグの両方で重複を防ぐ)
     e.rep = 1;
     const met = fujiiMet(), id = 'aptext_done_' + bi + '_' + key;
@@ -2271,7 +2548,7 @@ function _aptExtRowHtml(it, o){
     '<div style="font-size:12px;color:var(--muted);margin-top:2px">' + sub + '</div></div>' + badge + '</div>';
 }
 function _renderAptExtCard(bi, b){
-  if(!b || !_isStoreAptBuilding(b) || !G.initialSetupCompleted || !G.tut || G.tut.phase !== 'done') return '';
+  if(!b || !_isExtAptBuilding(b) || !G.initialSetupCompleted || !G.tut || G.tut.phase !== 'done') return '';
   const td = _aptTd(), wk = aptExtWorking(b), done = aptExtDoneCount(b);
   let head = '';
   if(wk){
@@ -2281,21 +2558,22 @@ function _renderAptExtCard(bi, b){
       '<div style="height:10px;border-radius:99px;background:#f0e2b8;margin-top:10px;overflow:hidden"><div style="width:' + pr + '%;height:100%;background:#e5b84a"></div></div><div style="display:flex;justify-content:space-between;gap:8px;font-size:11px;color:#8a5a00;margin-top:3px"><span>' + Math.min(total, Math.max(0, td - e.od)) + '日 / ' + total + '日</span><span>家賃収入・店舗の営業は通常どおり</span></div></div>';
   }
   const rows = APT_EXT_ORDER.map(k => {
-    const it = APT_EXT[k], e = b.ext && b.ext[k];
+    const it = aptExtDef(b, k), e = b.ext && b.ext[k];
     if(aptExtHas(b, k)) return _aptExtRowHtml(it, { bi, state:'done', when:_aptYearDate(e.done) + 'ごろ完成', tag: k === 'paint' && APT_PAINT[e.color] ? APT_PAINT[e.color].name : '' });
     if(wk) return k === wk ? '' : _aptExtRowHtml(it, { bi, state:'busy' });
     if(G.money < it.cost) return _aptExtRowHtml(it, { bi, state:'short', lack:it.cost - G.money });
     return _aptExtRowHtml(it, { bi, state:'idle' });
   }).join('');
   return '<div class="card" id="apt-ext-card"><div class="card-ttl" style="display:flex;align-items:center;gap:6px">🏗 建物の改修<span style="font-size:11px;font-weight:400;color:var(--muted);flex:1">大きな工事</span><span style="font-size:12px;font-weight:700;color:var(--gr3)">' + done + '/' + APT_EXT_ORDER.length + '</span></div>' +
-    '<div style="font-size:12px;color:var(--muted);line-height:1.6;margin:-2px 0 8px">工事は同時に1件まで。工事中も家賃収入と店舗の営業は続きます。</div>' + head + rows + '</div>';
+    '<div style="font-size:12px;color:var(--muted);line-height:1.6;margin:-2px 0 8px">工事は1棟につき同時に1件まで。工事中も家賃収入と店舗の営業は続きます。</div>' + head + rows + '</div>';
 }
 // ── 画面: 改修の内容(外壁は色の選択つき)と発注確認 ──
 function _aptExtPill(t, strong){ return '<span style="font-size:12px;font-weight:700;padding:3px 9px;border-radius:99px;white-space:nowrap;' + (strong ? 'background:#fff3d6;color:#8a5a00' : 'background:#e7f3e4;color:var(--gr3)') + '">' + t + '</span>'; }
-function _aptExtPreviewHtml(b, key, color){ return '<div class="apt-ext-prev" style="border-radius:12px;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.12)">' + _renderAptFacade3F(b, { done:[key], color }) + '</div>'; }
+function _aptExtFacadeHtml(b, pv){ return _isStoreAptBuilding(b) ? _renderAptFacade3F(b, pv) : _renderAptFacadeSmall(b, pv); }
+function _aptExtPreviewHtml(b, key, color){ return '<div class="apt-ext-prev" style="border-radius:12px;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.12)">' + _aptExtFacadeHtml(b, { done:[key], color }) + '</div>'; }
 function openAptExtModal(bi, key, color){
-  const b = (G.buildings || [])[bi], d = APT_EXT[key];
-  if(!b || !d || !_isStoreAptBuilding(b)) return;
+  const b = (G.buildings || [])[bi], d = b && aptExtDef(b, key);
+  if(!b || !d || !_isExtAptBuilding(b)) return;
   if(key === 'paint' && !APT_PAINT[color]) color = 'terracotta';
   const blk = _aptExtBlock(b, key);
   const sw = k => { const on = k === color, pp = APT_PAINT[k]; return '<button type="button" class="apt-ext-sw" data-color="' + k + '" onclick="aptExtColor(this)" style="flex:1;min-width:0;text-align:center;border:' + (on ? '3px solid var(--gr3)' : '2px dashed #bfcdbf') + ';background:' + (on ? '#e9f4e4' : '#fff') + ';border-radius:14px;padding:8px 4px;font-family:inherit;cursor:pointer"><div style="height:34px;border-radius:8px;overflow:hidden;border:1px solid rgba(0,0,0,.12);margin:0 4px"><div style="height:22px;background:' + pp.wall[0] + '"></div><div style="height:12px;background:' + pp.band[0] + '"></div></div><div style="font-size:13px;font-weight:700;margin-top:6px;color:var(--text)">' + pp.name + '</div><div class="apt-ext-sel" style="margin-top:2px;font-size:11px;font-weight:700;color:' + (on ? 'var(--gr3)' : 'transparent') + '">選択中</div></button>'; };
@@ -2333,17 +2611,17 @@ function aptExtToConfirm(btn){
   openAptExtConfirm(+sh.dataset.bi, sh.dataset.key, sh.dataset.color);
 }
 function openAptExtConfirm(bi, key, color){
-  const b = (G.buildings || [])[bi], d = APT_EXT[key];
+  const b = (G.buildings || [])[bi], d = b && aptExtDef(b, key);
   if(!b || !d) return;
   const blk = _aptExtBlock(b, key);
   if(key === 'paint' && !APT_PAINT[color]) color = 'terracotta';
   const td = _aptTd(), ed = td + d.days, after = G.money - d.cost, warn = !blk && after < APT_EXT_RESERVE;
   const rows = [['費用', _aptYen(d.cost)], ['AP', d.ap + '（' + G.ap + ' → ' + Math.max(0, G.ap - d.ap) + '）'], ['現金', _aptYen(G.money) + ' → <strong style="color:' + (warn ? '#b4540a' : 'inherit') + '">' + _aptYen(after) + '</strong>'], ['完了予定', _aptDateLabel(td) + ' → ' + _aptDateLabel(ed) + 'ごろ']];
   showActionModal('<div class="modal-title" style="margin-bottom:8px">' + d.name + 'を発注しますか？</div>' +
-    '<div style="display:flex;gap:10px;align-items:center;margin-bottom:10px"><div class="apt-mini" style="flex:0 0 190px;border-radius:10px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.15)">' + _renderAptFacade3F(b, { done:[key], color }) + '</div><div style="font-size:13px;line-height:1.6"><strong>' + b.name + '</strong>' + (key === 'paint' ? '<br>色：' + APT_PAINT[color].name : '') + '<br>工期：' + d.days + '日間</div></div>' +
+    '<div style="display:flex;gap:10px;align-items:center;margin-bottom:10px"><div class="apt-mini" style="flex:0 0 190px;border-radius:10px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.15)">' + _aptExtFacadeHtml(b, { done:[key], color }) + '</div><div style="font-size:13px;line-height:1.6"><strong>' + b.name + '</strong>' + (key === 'paint' ? '<br>色：' + APT_PAINT[color].name : '') + '<br>工期：' + d.days + '日間</div></div>' +
     '<div style="border:1px solid var(--border);border-radius:12px;overflow:hidden;font-size:14px;margin-bottom:8px">' + rows.map((r, i) => '<div style="display:flex;justify-content:space-between;gap:8px;padding:9px 12px;' + (i ? 'border-top:1px solid var(--border)' : '') + '"><span style="color:var(--muted)">' + r[0] + '</span><span>' + r[1] + '</span></div>').join('') + '</div>' +
     (warn ? '<div style="background:#fff3d6;color:#8a5a00;border-radius:10px;padding:8px 10px;font-size:12px;line-height:1.6;margin-bottom:8px">⚠ 発注後の現金が ' + _aptYen(APT_EXT_RESERVE) + ' を下回ります。毎月の支払い（家賃・給与・維持費）に余裕があるか、確認してから発注してください。</div>' : '') +
-    '<ul style="font-size:12px;line-height:1.7;color:var(--text);padding-left:18px;margin:0 0 10px"><li>工事中も、家賃収入と店舗の営業は続きます。</li><li>工事中は、ほかの建物の改修を発注できません。</li><li>発注後は、' + (key === 'paint' ? '色の変更・' : '') + '取り消しはできません。</li></ul>' +
+    '<ul style="font-size:12px;line-height:1.7;color:var(--text);padding-left:18px;margin:0 0 10px"><li>工事中も、家賃収入と店舗の営業は続きます。</li><li>工事が終わるまで、この建物のほかの改修は発注できません。</li><li>発注後は、' + (key === 'paint' ? '色の変更・' : '') + '取り消しはできません。</li></ul>' +
     (blk ? '<button type="button" class="choice-btn" style="width:100%;padding:12px;text-align:center;opacity:.45"><div class="choice-lbl" style="font-weight:700">' + blk.text + '</div></button>'
          : '<button type="button" class="choice-btn choice-btn-primary" onclick="aptExtOrderGo(' + bi + ',\'' + key + '\',\'' + (color || '') + '\')" style="width:100%;padding:12px;text-align:center"><div class="choice-lbl" style="font-weight:700">発注する<div style="font-size:12px;font-weight:400;margin-top:2px">' + _aptYen(d.cost) + '・AP -' + d.ap + '</div></div></button>') +
     '<button type="button" class="btn btn-bg" style="width:100%;margin-top:8px" onclick="openAptExtModal(' + bi + ',\'' + key + '\',\'' + (color || '') + '\')">戻る</button>');
@@ -2361,34 +2639,62 @@ const APT_EXT_OFFER = {
   paint: { day:390, occ:4, title:'外壁の塗り替えについて', body:'管理会社の藤井さんから、ご提案が届きました。\n\n「外壁の色あせが、少し目立ってきましたね。塗り替えると、建物の印象がずいぶん変わりますよ。まとまったお金がかかりますから、お店の様子を見て、無理のないときで大丈夫です。色もお好みで選べますからね」' }
 };
 function _fujiiExtCase(key, bi){
-  const b = G.buildings[bi], d = APT_EXT[key], o = APT_EXT_OFFER[key], pre = G.buildings.length > 1 ? b.name + ' ' : '';
-  return { id:'chr_fujii_ext_' + key, repeatable:false, domain:'landlord', sender:'管理会社（藤井）', icon:d.icon, apCost:0, expireDays:45, category:'mgmt', _noPend:true, _fujiiExt:{ key, bi },
-    title:pre + o.title, body:o.body.replace(/\n/g, '<br>'),
+  const b = G.buildings[bi], d = APT_EXT[key], o = APT_EXT_OFFER[key], multi = G.buildings.length > 1, pre = multi ? b.name + ' ' : '';
+  return { id:_fujiiCaseId('chr_fujii_ext_' + key, b), repeatable:false, domain:'landlord', sender:'管理会社（藤井）', icon:d.icon, apCost:0, expireDays:45, category:'mgmt', _noPend:true, _fujiiExt:{ key, bi },
+    title:pre + o.title, body:o.body.replace(/\n/g, '<br>') + (multi ? '<br><br>対象の建物：' + b.name : ''),
     choices:[
       { label:'建物の改修を見る', cost:0, noAP:true, effects:{ aptExtOpen:{ bi, key } }, label2:'決めるのは、あとからでも大丈夫', storyTag:'' },
       { label:'今は保留する', cost:0, noAP:true, effects:{}, label2:'あとから「建物の改修」でできます', storyTag:'' } ] };
 }
+// 追加物件の「入居何世帯以上で提案するか」(部屋数に合わせる。共用入口は世帯数を問わない)
+const APT_EXT_OFFER_OCC = { 4:{ sign:2, mail:2, rail:2, entry:0, paint:3 }, 8:{ sign:4, mail:4, rail:3, entry:0, paint:6 } };
+// その建物に、いま提案できる内容(なければ null)。{ kind:'upg'|'ext', key }
+function _fujiiNextOffer(b, td, day){
+  const P = _fujiiP(), store = _isStoreAptBuilding(b);
+  if(!_isExtAptBuilding(b) || b.sale || aptExtWorking(b)) return null;   // 売却の手続き中・工事中の建物には提案しない
+  if(store){
+    if(P.ledOffered == null || P.plantOffered == null) return null;      // 桜橋ハイツは、照明・花壇の提案が先(従来どおり)
+  } else {
+    const first = Math.max(Number.isFinite(P.ledOffered) ? P.ledOffered : -Infinity, Number.isFinite(P.plantOffered) ? P.plantOffered : -Infinity);
+    if(td - first < APT_EXT_SPACING) return null;
+    for(const k of APT_UPG_ORDER){   // 追加物件の照明・花壇(整備の機能が開いてから)
+      if(aptUpgOffered(k) && !aptHasUpg(b, k) && !(b.upgOffered && Number.isFinite(b.upgOffered[k]))) return { kind:'upg', key:k };
+    }
+  }
+  const offered = store ? P.extOffered : (b.extOffered || {});
+  const key = APT_EXT_ORDER.find(k => !Number.isFinite(offered[k]) && !(b.ext && b.ext[k]));   // 建物ごとに順番に1件ずつ(発注済み・提案済みは飛ばす)
+  if(!key) return null;
+  const o = APT_EXT_OFFER[key], occ = (b.rooms || []).filter(r => r && r.tenant).length;
+  const need = store ? o.occ : (APT_EXT_OFFER_OCC[b.rooms.length] || {})[key];
+  if(day < o.day || occ < need) return null;
+  if(key === 'entry' && !aptHasUpg(b, 'led')) return null;              // 入口: 照明の整備のあとに
+  if(key === 'paint' && aptExtDoneCount(b) < 2) return null;            // 外壁: ほかの外観改修を2件終えたあとに
+  if(G.money < aptExtDef(b, key).cost + APT_EXT_RESERVE) return null;   // 提案の現金条件(発注後に50万円以上)
+  return { kind:'ext', key };
+}
 function _fujiiExtOfferTick(td, day){
   const P = _fujiiP();
-  if(P.ledOffered == null || P.plantOffered == null) return;                  // 照明・花壇の提案が先
-  if(G.cases.some(c => c && c._fujiiExt && !c.resolved)) return;
+  if(G.cases.some(c => c && (c._fujiiExt || c._fujiiUpg) && !c.resolved)) return;
   if(P.extLastTd != null && td - P.extLastTd < APT_EXT_SPACING) return;
   if(G.cases.some(c => c && !c.resolved && c.character)) return;
-  const bi = _fujiiTargetBi(), b = bi >= 0 ? G.buildings[bi] : null;
-  if(!b || !_isStoreAptBuilding(b) || aptExtWorking(b)) return;
   if(!P.extOffered || typeof P.extOffered !== 'object') P.extOffered = {};
-  const key = APT_EXT_ORDER.find(k => !Number.isFinite(P.extOffered[k]) && !aptExtHas(b, k));   // 順番に1件ずつ(発注済み・提案済みは飛ばす)
-  if(!key) return;
-  const o = APT_EXT_OFFER[key], d = APT_EXT[key];
-  const occ = (b.rooms || []).filter(r => r && r.tenant).length;
-  if(day < o.day || occ < o.occ) return;
-  if(key === 'entry' && !aptHasUpg(b, 'led')) return;                         // 入口: 照明の整備のあとに
-  if(key === 'paint' && aptExtDoneCount(b) < 2) return;                       // 外壁: ほかの外観改修を2件終えたあとに
-  if(G.money < d.cost + APT_EXT_RESERVE) return;                              // 提案の現金条件(発注後に50万円以上)
-  addCase(_fujiiExtCase(key, bi));
-  if(G.cases.some(c => c && c.id === 'chr_fujii_ext_' + key)){
-    P.extOffered[key] = td; P.extLastTd = td;
-    addNews('📨 管理会社の藤井さんから、建物の改修のご提案が届きました');
+  const bs = G.buildings || [], n = bs.length;
+  if(!n) return;
+  // 前回提案した建物の次から順に回る(桜橋ハイツだけが続けて優先されないように)
+  const lastId = Number.isFinite(P.extLastBid) ? P.extLastBid : (P.extLastTd != null ? (bs[0].id || 0) : -1);   // 記録のない旧セーブの過去の提案は桜橋ハイツ
+  const from = bs.findIndex(b => (b.id || 0) > lastId), start = from < 0 ? 0 : from;
+  for(let i = 0; i < n; i++){
+    const bi = (start + i) % n, b = bs[bi], x = _fujiiNextOffer(b, td, day);
+    if(!x) continue;
+    const c = x.kind === 'upg' ? _fujiiUpgCase(x.key, bi) : _fujiiExtCase(x.key, bi);
+    addCase(c);
+    if(!G.cases.some(v => v && v.id === c.id)) continue;
+    if(x.kind === 'upg'){ if(!b.upgOffered) b.upgOffered = {}; b.upgOffered[x.key] = td; }
+    else if(_isStoreAptBuilding(b)) P.extOffered[x.key] = td;
+    else { if(!b.extOffered) b.extOffered = {}; b.extOffered[x.key] = td; }
+    P.extLastTd = td; P.extLastBid = b.id || 0;
+    addNews(x.kind === 'upg' ? '📨 管理会社の藤井さんから、建物の整備のご提案が届きました' : '📨 管理会社の藤井さんから、建物の改修のご提案が届きました');
+    return;
   }
 }
 
@@ -3847,7 +4153,7 @@ function renderTutMissionCard(){
     goalTab = 'home';
   } else if(G.buildings.length < 2){
     goalTitle = '空き家を取得して2棟目へ';
-    goalHint = `物件タブで空き家候補を確認できます。小型物件は80万円から購入可能です`;
+    goalHint = `物件タブで空き家候補を確認できます。小型アパートは${APT_BUY.small.price / 10000}万円です` + (G.money < APT_BUY.small.price ? `（あと${Math.ceil((APT_BUY.small.price - G.money) / 10000)}万円）` : '');
     goalColor = '#5c6bc0';
     goalTab = 'apt';
   } else {
@@ -4208,6 +4514,9 @@ function startGame(){
     _r4.grade = 0; _r4.rs = 'wait'; _r4.rw = { leftDay:0, wear:0, fixed:true, init:'104', reportDay:94, reportCap:97, holdUntilSetup:true, reported:false };
     _r6.grade = 0; _r6.rs = 'wait'; _r6.rw = { leftDay:0, wear:2, init:'106', reportDay:104, reportCap:110, avoidCase:'midori_apply', reported:false }; }
   G._aptUpdateNoticed = true;   // 新規ゲームには更新案内を出さない
+  G._aptRentRuleNoticed = true;
+  delete G.ledger; (G.buildings || []).forEach(b => delete b.ledger);   // 収支の記録は新しいゲームでは最初から
+  delete G.aptBuyTotal; delete G.aptSold;
   G.stores[0].menu=[];
   G.stores[0].menuAddedMonth={};
   G.stores[0].customers=7; // Balance v0.2-model-1: newCustomers(6)+regulars(1)
@@ -4555,6 +4864,7 @@ function advanceDay(){
     if(G.tut.daysAdvanced>=3) tutCheckMission('advance');
   }
   const _dayCalc = calcDailyRevenue();
+  _aptLedgerDay();
   const {rev,exp,profit,ingredientCost:_dailyIngCost}=_dayCalc;
   _lastDayStoreRev = _dayCalc.storeRev;   // 日次の売上表示(showDayFlash)用。保存しない一時値
   // キャッシュフロー分離：固定費は即日現金から引く、売上は月末に入金
@@ -4875,6 +5185,7 @@ function monthlyTick(){
   G._monthSnap.expense = G.monthExpense;
   G._monthSnap.ingredientCost = G.monthIngredientCost || 0;
   G._monthSnap.collected = collected;
+  _aptLedgerClose();
   G.monthRevenue=0; G.monthExpense=0; G.monthIngredientCost=0; // Balance v0.2-model-1
 }
 
@@ -5454,7 +5765,6 @@ function showYearReview(stage){
   stage = stage || 1;
   const totalGoEn   = (G._totalHouseholds||0) + Object.values(G.characters||{}).filter(c=>c&&c.met).length;
   const rep         = (G.regions[0]||{}).reputation || 0;
-  const totalAssets = (G.money||0) + (G.buildings||[]).reduce((a,b)=>a+(b.value||0),0);
   const storeCount  = (G.stores||[]).filter(s=>s.isOpen).length;
   const staffCount  = (G.staff||[]).length;
 
@@ -5472,13 +5782,34 @@ function showYearReview(stage){
     : '<div style="font-size:12px;color:var(--muted);text-align:center;padding:10px 0">この1年間の物語を育てました。</div>';
 
   const statCells = [
-    {id:'yr-ast',val:totalAssets,      fmt:v=>'¥'+v.toLocaleString(), label:'最終資産', warm:true },
     {id:'yr-gen',val:totalGoEn,        fmt:v=>v+'人',                 label:'ご縁',    warm:true },
     {id:'yr-rep',val:rep,              fmt:v=>fmtNum(v),              label:'地域評価', warm:true },
     {id:'yr-crd',val:G.creditScore||45,fmt:v=>fmtNum(v),             label:'信用度',  warm:false},
-    {id:'yr-str',val:storeCount,       fmt:v=>v+'店',                 label:'店舗数',  warm:false},
     {id:'yr-stf',val:staffCount,       fmt:v=>v+'人',                 label:'スタッフ', warm:false},
   ];
+
+  // 持っているもの(表示のみ)。建物の評価額は持たないので、現金と合算しない。
+  // 購入に使ったお金は支払いの累計で、売却した物件の分も含む。記録を始める前の購入は推測しない
+  const ownCell = (v, label, sub) => '<div style="background:#fff;border-radius:10px;padding:10px 4px;text-align:center;min-width:0">'
+    + '<div style="font-size:' + (v.length > 11 ? 12 : 14) + 'px;font-weight:700;white-space:nowrap">' + v + '</div>'
+    + (sub ? '<div style="font-size:10px;color:var(--text)">' + sub + '</div>' : '')
+    + '<div style="font-size:10px;color:var(--muted);margin-top:2px">' + label + '</div></div>';
+  const money = G.money || 0;
+  const unrecorded = (G.buildings||[]).slice(1).some(b => !(b.price > 0));
+  const ownHtml = '<div id="yr-own" style="background:var(--warm);border-radius:10px;padding:10px;margin-bottom:8px">'
+    + '<div style="font-size:10px;color:var(--muted);letter-spacing:.08em;margin-bottom:8px">あなたが持っているもの</div>'
+    + '<div style="display:grid;grid-template-columns:1.3fr 1.2fr .8fr;gap:6px">'
+      + ownCell((money < 0 ? '−¥' : '¥') + Math.abs(money).toLocaleString(), '手元の現金')
+      + ownCell(totalBuildings() + '棟', 'アパート', '入居 ' + occupiedRooms() + '/' + totalRooms() + '室')
+      + ownCell(storeCount + '店', '店舗')
+    + '</div>'
+    + (G.aptBuyTotal > 0
+      ? '<div style="border-top:1px solid var(--border);margin-top:10px;padding-top:8px;text-align:center">'
+        + '<div style="font-size:12px;color:var(--text)">物件の購入に使ったお金(累計) <strong>¥' + G.aptBuyTotal.toLocaleString() + '</strong></div>'
+        + '<div style="font-size:10px;color:var(--muted);line-height:1.7">売却した物件の分も含みます。物件の価値や利益ではありません。'
+        + (unrecorded ? '<br>以前に購入した物件の分は、記録がないため含みません。' : '') + '</div></div>'
+      : '')
+    + '</div>';
 
   const statsHtml = statCells.map(c =>
     '<div style="background:var('+(c.warm?'--warm':'--bg2')+');border-radius:10px;padding:10px 8px;text-align:center">'
@@ -5530,7 +5861,8 @@ function showYearReview(stage){
     +'<div style="font-size:17px;font-weight:700;font-family:\'Noto Serif JP\',serif">1年間を振り返りましょう</div>'
     +'<div style="font-size:11px;color:var(--muted);margin-top:4px">1年目 4月〜3月30日 の記録</div>'
     +'</div>'
-    +'<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:14px">'+statsHtml+'</div>'
+    +ownHtml
+    +'<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:14px">'+statsHtml+'</div>'
     +'<div style="background:var(--bg2);border-radius:10px;padding:14px;margin-bottom:14px">'
     +'<div style="font-size:10px;color:var(--muted);letter-spacing:.08em;margin-bottom:10px">この1年間の出来事</div>'
     +milestoneHtml
@@ -8789,11 +9121,11 @@ function _aptRoomsBySlot(b){
   return _APT3F_SLOTS.map((s,i) => allNums ? byNum[s.num] : b.rooms[i]);
 }
 
-// ── 住民歩行(桜橋ハイツ外観・3階建てのみ): 入居中の住民が共用玄関から出て、歩道を左右どちらかへ歩く ──
+// ── 住民歩行(桜橋ハイツと追加物件の外観): 入居中の住民が共用玄関から出て、歩道を左右どちらかへ歩く ──
 // 物件タブを表示している間、入居中の住民が1人ずつ繰り返し歩く(DEV_MODEでは出さない)。
 // 描画のみ: 状態・保存には触れない(乱数は Math.random のみ)。人物は入居者のうち1人(世帯は代表者1人分)。
 const _APT_WALK = {
-  P:32, FEET:205, DOORX:255,            // 人物の高さ(基準単位=外観340幅に対する値)・靴底の下端y(歩道は202〜207)・共用玄関の扉の中心x
+  P:32, FEET:205, DOORX:255, DOORX_SMALL:170,   // 人物の高さ(基準単位=外観340幅に対する値)・靴底の下端y(歩道は202〜207)・共用玄関の扉の中心x
   SPEED:45, STEP:0.28, SLOW:2/3,        // 標準速度(基準単位/秒)・歩行コマの切替間隔(秒)・高齢者の倍率(速度とコマ切替の両方に適用)
   AGE_SLOW:60,                          // この年齢以上は SLOW
   WAIT_MAX:10000,                       // 画像の読み込みを待つ上限(ms)。超えたら読み込み途中でも歩き始める(永久に待たない)
@@ -8853,7 +9185,7 @@ function _aptWalkerPick(b, prev){
   const age=Number(t.age), hd=_APT_WALK.HD[sprite];
   const slow=(hd && hd.ELDER) || (!(hd && hd.FIXED) && ((t.isCharacter==='tanaka') || (Number.isFinite(age) && age>=_APT_WALK.AGE_SLOW)));   // FIXED の住民は年齢に関わらず標準速度
   const back=Math.random()<_APT_WALK.BACK_P, side=Math.random()<0.5;     // side=true: 画面の右端を使う
-  return { room:room, tenant:t, sprite:sprite, slow:slow, back:back, right:back ? !side : side, key:c.key };   // right=歩く向き(帰宅は端→玄関なので端と逆向き)
+  return { door:_isSmallAptBuilding(b) ? _APT_WALK.DOORX_SMALL : _APT_WALK.DOORX, room:room, tenant:t, sprite:sprite, slow:slow, back:back, right:back ? !side : side, key:c.key };   // right=歩く向き(帰宅は端→玄関なので端と逆向き)
 }
 // 歩行要素のHTML(w=_aptWalkerPick の結果)。足元は歩道に合わせ、素材は左向きなので右へ歩くときだけ反転する
 // 素材は既存の60×72・2コマ(walk1/walk2を交互)が基本。_APT_WALK.HD に登録した住民だけ、専用の寸法・コマ順・コマ時間で動く(住民ごとの移動・速度・位置の計算は共通)
@@ -8863,7 +9195,7 @@ function _aptWalkerHtml(w){
   const S=hd||{ base:w.sprite, W:60, H:72, PERSON:61, SOLE:66, CX:30, ORDER:['walk1','walk2'], DT:A.STEP };
   const k=A.P/S.PERSON, fw=S.W*k, fh=S.H*k;                             // 素材(人物高=PERSON画素)を人物の高さ P に拡大
   const cx=w.right ? S.W-S.CX : S.CX;                                    // 右向きは画像を反転するので、体の基準点も左右反転する
-  const doorX=A.DOORX-cx*k, edgeX=(w.back ? !w.right : w.right) ? 341 : -fw-1;   // 共用玄関の中心 / 外観の右端・左端の外
+  const doorX=(w.door||A.DOORX)-cx*k, edgeX=(w.back ? !w.right : w.right) ? 341 : -fw-1;   // 共用玄関の中心 / 外観の右端・左端の外
   const x0=w.back ? edgeX : doorX, x1=w.back ? doorX : edgeX;            // 外出=玄関→画面端 / 帰宅=画面端→玄関(同じ移動アニメーションの向きを逆にするだけ)
   const slowK=w.slow?A.SLOW:1, speed=A.SPEED*slowK, step=S.DT/slowK;     // 高齢者は移動もコマ切替も 2/3
   const dur=Math.abs(x1-x0)/speed;
@@ -8929,18 +9261,14 @@ async function _aptWalkLoop(tok,cont){
   }
 }
 
-function _renderAptFacade3F(b, pv){
-  const nm = String(b.name || '');
-  const V = _aptExtView(b, pv), PA = V.paint ? APT_PAINT[V.paint] : null;   // Phase4C: 建物の改修の状態(pv=発注前の完成イメージ)
-  const ck = nm + '|' + (V.paint || '') + (V.mail ? 'm' : '') + (V.sign ? 's' : '') + (V.entry ? 'e' : '');   // 静的部分のキャッシュは、外壁の色・ポスト・看板・入口の状態ごとに分ける
-  const cr='#f5ead0', woodM='#8c6030', wood='#a87840', woodD='#6a4820', woodX='#5f3f1e', roof='#7a5228';
-  const glass='#bcd6dd', glassD='#a0c0c8', warm='#f7d98a', warm2='#f3d58a';
-  const red='#7a1a1a', red2='#721818', green='#4f7f63', greenD='#35604a', stone='#8a8478';
-  let h='';
-  const R=(x,y,w,hh,c)=>{ h+='<i style="left:'+(x/3.4).toFixed(3)+'%;top:'+(y/2.3).toFixed(3)+'%;width:'+(w/3.4).toFixed(3)+'%;height:'+(hh/2.3).toFixed(3)+'%;background:'+c+'"></i>'; };
+// ── 外観の共通部品(桜橋ハイツと追加物件で共用)。add に絵のHTMLを渡していく。座標は外観340×230が基準 ──
+function _aptFacadeKit(add, V){
+  const cr='#f5ead0', woodM='#8c6030', wood='#a87840', woodD='#6a4820', woodX='#5f3f1e';
+  const glass='#bcd6dd', glassD='#a0c0c8';
+  const R=(x,y,w,hh,c)=>{ add('<i style="left:'+(x/3.4).toFixed(3)+'%;top:'+(y/2.3).toFixed(3)+'%;width:'+(w/3.4).toFixed(3)+'%;height:'+(hh/2.3).toFixed(3)+'%;background:'+c+'"></i>'); };
   // 文字: 枠内中央。font-size は px を先に書き、cqw 対応環境で縮尺に追従。mn: 狭い画面でも読めるよう最小文字サイズ(px)を保証
   const T=(x,y,w,hh,fs,mn,c,fam,ls,txt)=>{
-    h+='<span class="apt3f-t" style="left:'+(x/3.4).toFixed(3)+'%;top:'+(y/2.3).toFixed(3)+'%;width:'+(w/3.4).toFixed(3)+'%;height:'+(hh/2.3).toFixed(3)+'%;color:'+c+';font-family:'+fam+';font-size:'+fs+'px;font-size:max('+mn+'px,calc(100cqw*'+fs+'/340));letter-spacing:'+ls+'px;letter-spacing:calc(100cqw*'+ls+'/340)">'+txt+'</span>';
+    add('<span class="apt3f-t" style="left:'+(x/3.4).toFixed(3)+'%;top:'+(y/2.3).toFixed(3)+'%;width:'+(w/3.4).toFixed(3)+'%;height:'+(hh/2.3).toFixed(3)+'%;color:'+c+';font-family:'+fam+';font-size:'+fs+'px;font-size:max('+mn+'px,calc(100cqw*'+fs+'/340));letter-spacing:'+ls+'px;letter-spacing:calc(100cqw*'+ls+'/340)">'+txt+'</span>');
   };
   // 窓(40x28)。枠・ガラス・桟・窓台は共通、ガラスの中身だけ状態で変える
   const win=(x,y,state,ci)=>{
@@ -8999,6 +9327,18 @@ function _renderAptFacade3F(b, pv){
     if(!d.v){ tow('#f6f3ea','#cdbf9c','#8fb6d4'); tee('#8fb6d4','#7aa2c2','#7aa2c2'); }   // 白タオル(青ライン)+淡青Tシャツ
     else    { tow('#9cc4dc','#86b0cb','#86b0cb'); tee('#f6f3ea','#cdbf9c','#e3dccb'); }   // 淡青タオル+白Tシャツ
   };
+  return {R,T,win,rail,deckBack,deckFront};
+}
+
+function _renderAptFacade3F(b, pv){
+  const nm = String(b.name || '');
+  const V = _aptExtView(b, pv), PA = V.paint ? APT_PAINT[V.paint] : null;   // Phase4C: 建物の改修の状態(pv=発注前の完成イメージ)
+  const ck = nm + '|' + (V.paint || '') + (V.mail ? 'm' : '') + (V.sign ? 's' : '') + (V.entry ? 'e' : '');   // 静的部分のキャッシュは、外壁の色・ポスト・看板・入口の状態ごとに分ける
+  const cr='#f5ead0', woodM='#8c6030', wood='#a87840', woodD='#6a4820', woodX='#5f3f1e', roof='#7a5228';
+  const glass='#bcd6dd', glassD='#a0c0c8', warm='#f7d98a', warm2='#f3d58a';
+  const red='#7a1a1a', red2='#721818', green='#4f7f63', greenD='#35604a', stone='#8a8478';
+  let h='';
+  const {R,T,win,rail,deckBack,deckFront} = _aptFacadeKit(x=>{ h+=x; }, V);   // 部品は追加物件の外観と共通
 
   // ── 静的部分(キャッシュ): 空・外壁・帯・屋根 ──
   let c = _APT3F_CACHE[ck];
@@ -9128,9 +9468,135 @@ function _renderAptFacade3F(b, pv){
   return '<div class="apt3f" role="img" aria-label="'+label+facLabel+'">'+c.top+h+c.bottom+fac+'</div>';
 }
 
+// ── 追加物件(4室・8室)の外観: 2階建て・店舗なし。窓・ベランダ・生活感は桜橋ハイツと同じ部品 ──
+function _isSmallAptBuilding(b){ return !!(b && !_isStoreAptBuilding(b) && b.rooms && (b.rooms.length === 4 || b.rooms.length === 8)); }
+function _renderAptFacadeSmall(b, pv){
+  const n = b.rooms.length, wide = n > 4;
+  const V = _aptExtView(b, pv), PA = V.paint ? APT_PAINT[V.paint] : null;   // 建物の改修の状態(pv=発注前の完成イメージ)
+  const hasLed = aptHasUpg(b, 'led'), hasPlant = aptHasUpg(b, 'plant');     // 建物の整備。購入済みなら旧セーブでも描く
+  let h = '';
+  const {R,T,win,rail,deckBack,deckFront} = _aptFacadeKit(x=>{ h+=x; }, V);
+  const cr='#f5ead0', woodM='#8c6030', wood='#a87840', woodD='#6a4820', woodX='#5f3f1e', stone='#8a8478';
+  const glass='#bcd6dd', warm2='#f3d58a', green='#4f7f63', greenD='#35604a';
+  const roof = wide ? '#6d6a78' : '#5f7560', roofHi = wide ? '#8a8796' : '#7d9478';   // 屋根の色で4室と8室を見分ける
+  const bx = wide ? 8 : 44, bw = 340 - bx * 2;
+
+  // 空・雲・遠くの家並み
+  R(0,0,340,230,'#d6e8ee');
+  [[34,18,34,7],[44,13,20,6],[250,30,40,7],[262,25,22,6],[170,12,26,5]].forEach(a => R(a[0],a[1],a[2],a[3],'#eef6f8'));
+  R(0,130,340,72,'#e4ecd8');
+  if(!wide){
+    [[0,104,40,98,'#dcd8cc'],[4,96,30,8,'#b9b3a6'],[298,112,42,90,'#e2dccd'],[304,104,32,8,'#bfb4a4']].forEach(a => R(a[0],a[1],a[2],a[3],a[4]));
+    [[8,116],[22,116],[8,138],[310,124],[326,124]].forEach(a => R(a[0],a[1],8,9,'#c6dce2'));
+  }
+  // 屋根
+  R(bx+28,44,bw-56,8,roof); R(bx+28,44,bw-56,1,roofHi);
+  R(bx+12,52,bw-24,6,wood);
+  R(bx-6,58,bw+12,16,roof); R(bx-6,58,bw+12,2,roofHi); R(bx-6,66,bw+12,1,'rgba(0,0,0,.22)'); R(bx-6,72,bw+12,2,woodX);
+  R(bx+40,32,8,14,stone); R(bx+38,30,12,3,'#6f6a5e');
+  // 外壁と帯
+  R(bx,74,bw,62,PA?PA.wall[0]:'#f0e4cc'); R(bx,140,bw,62,PA?PA.wall[1]:'#ecdfc0');
+  R(bx,134,bw,6,PA?PA.band[0]:wood); R(bx,139,bw,2,PA?PA.band[1]:woodD);
+  R(bx,74,3,128,'#e0d2b0'); R(bx+bw-3,74,3,128,'#e0d2b0');
+  R(bx,196,bw,6,'#cdbf9c');
+  // 建物名の看板(2階中央)と階段室の小窓
+  const nm = String(b.name || '').replace(/[&<>"]/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[ch]));
+  if(V.sign){   // 看板の交換後: 表札型(クリーム地+緑の縁+桜のマーク)と、右の壁の縦長の袖看板
+    R(117,90,106,24,'#4f7f63'); R(119,92,102,20,'#fbf6e8'); R(119,111,102,1,'#e4dcc4');
+    R(123,98,7,7,'#f1a9bd'); R(125,97,3,9,'#f1a9bd'); R(122,100,9,3,'#f1a9bd'); R(126,101,1,1,'#c4456f');
+    T(132,92,88,20,9,8,'#2f5a45',"'Noto Sans JP',sans-serif;font-weight:700",0,nm);
+  } else {
+    R(121,92,98,20,woodM); R(123,94,94,16,cr); R(123,94,94,1,wood);
+    T(121,93,98,18,9,8,greenD,"'Noto Sans JP',sans-serif;font-weight:700",0,nm);
+  }
+  R(147,116,46,14,woodM); R(149,118,42,10,glass); R(169,118,2,10,woodM);
+  // 共用入口(1階中央)・郵便受け・灯
+  if(V.entry){   // 共用入口の改修後: 木目の庇・石タイル・ガラスの両開き扉(扉の位置は元と同じ)
+    R(135,153,70,3,'#3d3a36'); R(137,156,66,7,'#b98a52'); for(let sx=139;sx<203;sx+=6) R(sx,156,1,7,'#9a7040'); R(135,162,70,3,'#2c2926');
+    R(137,165,62,37,'#d8cfbd'); for(let ty=170;ty<202;ty+=6) R(137,ty,62,1,'#c3b9a3'); for(let tx=143;tx<199;tx+=10) R(tx,165,1,37,'#c9bfab');
+    R(143,167,52,35,'#3e444a'); R(145,169,23,33,'#bcd6dd'); R(171,169,23,33,'#bcd6dd'); R(168,169,3,33,'#3e444a');
+    R(147,171,4,1,'#e6f1f5'); R(173,171,4,1,'#e6f1f5'); R(145,196,23,6,'#a0c0c8'); R(171,196,23,6,'#a0c0c8');
+    R(164,182,2,10,'#c8cfd4'); R(173,182,2,10,'#c8cfd4'); R(165,164,12,2,'#e9e4d0');
+    R(139,200,60,2,'#b9ae98'); R(137,202,64,3,'#a59a84');
+  } else {
+    R(137,154,66,9,green); R(137,154,66,2,'#6f9f83'); R(135,162,70,3,greenD);
+    R(141,165,58,37,greenD); R(145,168,50,34,green); R(153,172,34,16,glass); R(169,172,2,16,greenD);
+    R(153,192,34,2,greenD); R(187,194,3,3,warm2);
+  }
+  if(V.mail){   // 集合ポストの交換後: 世帯数ぶんのステンレスの集合ポスト(2列)
+    const mh = wide ? 4 : 2;
+    R(205,166,15,mh*7+3,'#3a444c'); R(205,166,15,1,'#6b7882');
+    for(let col=0;col<2;col++) for(let row=0;row<mh;row++){ const x=206+col*7, y=168+row*7;
+      R(x,y,6,6,'#b9c3cb'); R(x,y,6,1,'#e6ecf0'); R(x+1,y+2,4,1,'#2c343a'); R(x+1,y+4,4,1,(row+col)%2?'#d9534f':'#f0c04a'); }
+  } else { R(208,172,9,13,stone); R(209,175,7,1,'#d6e8ee'); R(209,179,7,1,'#d6e8ee'); }
+  R(127,170,6,9,'#2e2e2e'); R(128,171,4,7,'#ffe9a0');
+  R(139,202,62,3,'#b8a888');
+
+  // 部屋: 前半が1階、後半が2階。左から順。入居状況は描画のたびに b.rooms から読む
+  const xs = wide ? [18,74,226,282] : [70,230];
+  const life = wide ? ['103',null,'104',null,'101',null,'105','103'] : ['103',null,'101','105'];   // ベランダの小物(桜橋の並びを借りる)
+  const cnt = { occ:0, seek:0, vac:0, work:0 };
+  b.rooms.forEach((r, i) => {
+    const upper = i >= xs.length, x = xs[i % xs.length], T0 = upper ? 84 : 140, state = _aptWindowState(r);
+    cnt[state]++;
+    if(!upper) R(x-8,T0+1,56,4,'rgba(70,45,20,.12)');
+    win(x, T0+7, state, i % _APT3F_CURTAINS.length);
+    deckBack(life[i], x, T0, state === 'occ');
+    rail(x, T0);
+    deckFront(life[i], x, T0, state === 'occ');
+    if(state === 'work'){ R(x+5,T0+35,30,11,'#6a4820'); R(x+6,T0+36,28,9,'#f2c94c'); R(x+6,T0+36,28,1,'#fbe08a'); T(x+6,T0+36,28,9,7,8,'#4a2f10',"'Noto Sans JP',sans-serif",0,'工事中'); }
+  });
+
+  // 植木・生け垣・自転車・道路(歩道と足元の位置は桜橋ハイツと同じ)
+  const tree = (x, y) => { R(x,y,14,16,'#508030'); R(x-2,y+2,18,10,'#639922'); R(x+1,y+14,12,9,'#b87040'); };
+  if(wide){ tree(-2,180); tree(328,180); }
+  else {
+    tree(20,180); tree(306,180);
+    R(2,188,14,14,'#6aa032'); R(0,192,18,8,'#508030'); R(324,190,16,12,'#6aa032');
+    const wheel = x => { R(x+2,190,7,2,'#3a3a3a'); R(x,192,2,7,'#3a3a3a'); R(x+9,192,2,7,'#3a3a3a'); R(x+2,199,7,2,'#3a3a3a'); R(x+5,195,1,1,'#8a949c'); };
+    wheel(36); wheel(54); R(41,194,13,2,'#b5532a'); R(46,188,2,7,'#b5532a'); R(43,187,6,2,'#3a3a3a'); R(55,187,2,8,'#b5532a'); R(54,186,6,2,'#3a3a3a');
+  }
+  R(0,202,340,5,'#d8c9a3');
+  R(0,207,340,23,'#8f8a7e'); R(0,207,340,2,'#6f6a5e');
+  [20,70,120,170,220,270].forEach(x => R(x,219,26,2,'#e4dcc0'));
+
+  if(V.sign){   // 袖看板(窓・ベランダの外)
+    const sx = wide ? 325 : 281, fs = Math.min(8, 72 / Math.max(1, String(b.name || '').length));
+    R(sx,80,14,92,'#4f7f63'); R(sx+1,81,12,90,'#fbf6e8'); R(sx+11,76,2,4,'#6a4820'); R(sx+3,87,7,3,'#f1a9bd'); R(sx+5,85,3,7,'#f1a9bd'); R(sx+6,88,1,1,'#c4456f');
+    h += '<span class="apt3f-t" style="left:' + ((sx+1)/3.4).toFixed(3) + '%;top:' + (96/2.3).toFixed(3) + '%;width:' + (12/3.4).toFixed(3) + '%;height:' + (74/2.3).toFixed(3) + '%;writing-mode:vertical-rl;color:#2f5a45;font-family:\'Noto Sans JP\',sans-serif;font-weight:700;font-size:7px;font-size:max(6px,calc(100cqw*' + fs.toFixed(2) + '/340))">' + nm + '</span>';
+  }
+  if(hasPlant){   // 入口の左右の花壇(歩道には掛けない)
+    const bed=(x,w)=>{ R(x,191,w,3,'#c79a5a'); R(x-1,194,w+2,9,'#7a4f26'); R(x,194,w,1,'#a67a42'); R(x,201,w,2,'#4a2f1a'); };
+    (wide ? [[122,16],[202,17]] : [[118,19],[202,22]]).forEach(([x,w]) => { bed(x,w); R(x+1,184,w-2,8,'#4f9a3c'); R(x+3,180,w-7,5,'#6dbb4e');
+      [['#ef5b8c',1,182],['#ffd23c',6,178],['#ffffff',11,183],['#b66ad8',w-6,181]].forEach(([c,dx,y]) => { R(x+dx,y,5,5,c); R(x+dx+1,y+1,3,3,'#fff3a8'); R(x+dx+2,y+2,1,1,'#e0a020'); }); });
+  }
+  if(hasLed){   // 入口の左右の灯具・庇の下の灯り・歩道の光だまり
+    [131,209].forEach(cx => { R(cx-9,143,18,24,'rgba(255,214,100,.28)'); R(cx-6,147,12,16,'rgba(255,230,140,.45)'); R(cx-5,146,10,2,'#2e2e2e'); R(cx-4,148,8,10,'#ffd84a'); R(cx-3,149,6,8,'#fff0a8'); R(cx-1,150,2,5,'#ffffff'); R(cx-5,158,10,2,'#2e2e2e'); });
+    [151,170,189].forEach(x => { R(x-2,165,5,1,'#fff6c8'); R(x-3,166,7,4,'rgba(255,240,160,.45)'); });
+    R(145,168,50,34,'rgba(255,220,120,.16)'); R(128,198,84,7,'rgba(255,232,140,.55)');
+  }
+  if(V.work){   // 工事中の表示(家賃・歩行・窓の生活感には影響しない)
+    const SH='rgba(150,178,198,.78)', TP='#f2c94c';
+    const plate=(x,y,w,txt)=>{ R(x-1,y-1,w+2,13,'#6a4820'); R(x,y,w,11,TP); R(x,y,w,1,'#fbe08a'); T(x,y,w,11,8,8,'#4a2f10',"'Noto Sans JP',sans-serif",0,txt); };
+    if(V.work==='paint'){
+      R(bx,74,bw,62,'rgba(150,178,198,.55)'); R(bx,140,bw,28,'rgba(150,178,198,.55)'); for(let k=0;k<9;k++) R(bx,76+k*10,bw,1,'rgba(255,255,255,.28)');
+      (wide ? [8,66,122,170,218,274,330] : [44,100,170,238,294]).forEach(x => { R(x,72,2,130,'#7d8389'); R(x,72,1,130,'#aab0b6'); });
+      [98,126,152].forEach(y => { R(bx-6,y,bw+12,2,'#6d737a'); R(bx-6,y,bw+12,1,'#b5bbc1'); });
+      plate(142,96,56,'外壁塗装中');
+    } else if(V.work==='entry'){ R(131,166,78,37,'#e9ecee'); for(let x=131;x<209;x+=8) R(x,168,4,35,'#d7dcdf'); R(131,166,78,3,TP); R(129,166,3,37,'#9aa3ab'); R(208,166,3,37,'#9aa3ab'); plate(143,182,54,'入口改修中');
+    } else if(V.work==='rail'){ [84,140].forEach(T0 => xs.forEach(x => R(x-6,T0+41,52,9,SH))); plate(137,116,66,'手すり塗装中');
+    } else if(V.work==='sign'){ R(wide?324:280,78,16,96,SH); R(wide?324:280,78,16,2,TP); R(121,92,98,20,SH); R(121,92,98,2,TP); plate(139,96,62,'看板工事中');
+    } else if(V.work==='mail'){ R(205,168,16,26,SH); R(205,168,16,2,TP); R(209,196,7,6,'#e8742a'); R(210,195,5,2,'#ffffff'); }
+  }
+
+  const label = nm + ' 外観（2階建て・' + n + '室）入居' + cnt.occ + '室・募集中' + cnt.seek + '室・空室' + cnt.vac + '室' + (cnt.work ? '・工事中' + cnt.work + '室' : '');
+  const facLabel = (hasLed ? '・共用入口に照明' : '') + (hasPlant ? '・入口わきに花壇' : '') + (V.paint ? '・外壁は' + APT_PAINT[V.paint].name : '') + (V.sign ? '・新しい看板' : '') + (V.mail ? '・集合ポスト' : '') + (V.entry ? '・改修した共用入口' : '') + (V.rail ? '・塗装した手すり' : '') + (V.work ? '・' + APT_EXT[V.work].name + '中' : '');
+  return '<div class="apt3f" role="img" aria-label="' + label + facLabel + '">' + h + '</div>';
+}
 function _renderAptFacade(b){
   if(!b || !b.rooms || !b.rooms.length) return '';
   if(_isStoreAptBuilding(b)) return _renderAptFacade3F(b);
+  if(_isSmallAptBuilding(b)) return _renderAptFacadeSmall(b);
   const total = b.rooms.length;
   const floors = Math.min(4, Math.ceil(total / 3));
   const cols = Math.ceil(total / floors);
@@ -9553,8 +10019,8 @@ const DAILY_EVENTS = [
    storyContext:'町内会長から電話。「隣の田んぼの空き家、処分に困ってる人がいてね……」',
    body:'近隣の空き家所有者から管理・購入の相談が届きました。買い取れば物件を増やせますが、まず管理委託だけでも地域貢献になります。',
    choices:[
-     {label:'購入する（¥1,200,000）',cost:1200000,effects:{score:10,newBuilding:true},
-      label2:'物件+1棟・地域の空き家問題に貢献',storyTag:'空き家を購入した。地域の空き家問題に向き合う決断だった。'},
+     {label:'購入する（¥3,600,000）',cost:3600000,effects:{score:10,newBuilding:true},
+      label2:'4室の物件+1棟・維持費¥60,000/月',storyTag:'空き家を購入した。地域の空き家問題に向き合う決断だった。'},
      {label:'管理委託だけ引き受ける（¥100,000）',cost:100000,effects:{score:8,rep:6},
       label2:'地域評判+6',storyTag:'空き家の管理委託を引き受けた。小さな一歩だが確実な地域貢献だ。'},
      {label:'今回は断る',cost:0,noAP:true,effects:{score:0},label2:'変化なし',storyTag:'空き家の相談を断った。'},
@@ -13349,7 +13815,7 @@ function generateWeeklyCases(){
   if(G._debugCase)
     console.log('[CaseGen] selected=['+selected.map(c=>c.id).join(',')+'] total='+selected.length);
 
-  selected.forEach(c => addCase(c));
+  selected.forEach(c => { const e = _aptBindSecurity(c); if(e) addCase(e); });
 }
 
 // 採用の再提案(みどり・田村・坂本): 未採用のまま既存の発生条件を満たしていれば、見送り(断る・期限切れ)から _REHIRE_DAYS 日後にもう一度提案する(暫定45日)。
@@ -14608,8 +15074,11 @@ function generateRoomApplicationCases(force){   // force={bi,ri,referral}: 知�
         const _rescue = _info.cap > 0 && (_aTd - _since) >= _info.cap;
         if(!_rescue && Math.random() >= _info.p) return;
       } else if((r.rent / aptRefRent(b, r)) > 1.20) return;
-      const available = APPLICANTS.filter(a => !usedNames.has(a.name));
+      let available = APPLICANTS.filter(a => !usedNames.has(a.name));
       if(available.length === 0) return;
+      const handedOver = new Set([].concat(...(G.aptSold || []).map(e => e.names || [])));
+      const fresh = available.filter(a => !handedOver.has(a.name));
+      if(fresh.length) available = fresh;
       const t = available[Math.floor(Math.random() * available.length)];
       usedNames.add(t.name); // 同バッチで同じ人が複数部屋に出ないよう追加
       r.lastApplyDay = _aTd;
@@ -14624,7 +15093,7 @@ function generateRoomApplicationCases(force){   // force={bi,ri,referral}: 知�
         createdYear: G.year, createdMonth: G.month, createdDay: G.day,
         expirePenalty: { news: `📋 ${b.name} ${r.num}号室への入居申込が期限切れ。申込者は別の物件を選んだ。` },
         title: `入居申込 — ${b.name} ${r.num}号室`,
-        _aptTgt: { kind:'apply', bi, ri },
+        _aptTgt: { kind:'apply', bi, ri, rent:r.rent },
         body: `${force && force.referral ? force.referral + 'さんのご紹介です。\n\n' : ''}${b.name} ${r.num}号室への入居申込が届きました。\n\n申込者：${t.name}（${t.age}歳・${t.type}）\n収入：${t.income}\n保証：${riskTag}\n\n希望賃料：${fmt(r.rent)}/月`,
         choices: [
           {label:'承認する', cost:0,
@@ -15203,6 +15672,7 @@ function showCashCrisisModal(){
         ・売上を増やしてから投資する順番を意識する<br>
         ・月末の売掛金入金を確認してから判断する
       </div>
+      ${(G.buildings || []).filter(b => b.sale).map(b => `<div style="background:#eef4ea;border-radius:10px;padding:8px 12px;margin-bottom:10px;font-size:11px;line-height:1.7">🔑 ${b.name}の引き渡しまで、あと${Math.max(0, b.sale.ed - _aptTd())}日（+${_aptSaleYen(b.sale.price)}）</div>`).join('')}
       <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:6px">▼ 対応を選んでください</div>
       <div style="display:flex;flex-direction:column;gap:8px">
         <button class="choice-btn" onclick="resolveCashCrisis('loan')">
@@ -15294,20 +15764,30 @@ function analyzeCashCrisisReasons(){
 
 function showBankruptcyCrisisModal(){
   const hasSecondStore = G.stores.length >= 2;
-  const hasSecondBuilding = G.buildings.length >= 2;
   const sellStoreAmt = 800000;
-  const sellBuildingAmt = 1500000;
 
   const sellStoreBtn = hasSecondStore ? `
     <button class="choice-btn" onclick="resolveBankruptcy('sell_store')">
       <div class="choice-lbl" style="color:var(--orange)">🏪 2号店を売却（+¥${(sellStoreAmt/10000).toFixed(0)}万）</div>
       <div class="choice-eff">売上減・スタッフ解雇・地域評価-15</div>
     </button>` : '';
-  const sellBuildingBtn = hasSecondBuilding ? `
-    <button class="choice-btn" onclick="resolveBankruptcy('sell_building')">
-      <div class="choice-lbl" style="color:var(--orange)">🏢 2号棟を売却（+¥${(sellBuildingAmt/10000).toFixed(0)}万）</div>
-      <div class="choice-eff">家賃収入減・信用度-10</div>
-    </button>` : '';
+  // 緊急売却: 2号棟以降は、どの物件でも選べる
+  const sellBuildingBtn = G.buildings.map((b, bi) => (bi > 0 && !aptSaleBlock(b, true)) ? `
+    <button class="choice-btn" onclick="openSellBuildingConfirm(${bi})">
+      <div class="choice-lbl" style="color:var(--orange)">🏢 ${b.name}を緊急売却（今日 ¥${aptSellPrice(b, true).toLocaleString()}）</div>
+      <div class="choice-eff">入居者はそのまま住み続けます・信用度-10（次の画面で確認できます）${b.sale ? '<br>通常の売却の手続き中（あと' + Math.max(0, b.sale.ed - _aptTd()) + '日で ¥' + b.sale.price.toLocaleString() + '）' : ''}</div>
+    </button>` : '').join('');
+
+  const _raise = aptRaisePlan();
+  const rentUpBtn = _raise.list.length ? `
+    <button class="choice-btn" onclick="openCrisisRaiseConfirm()">
+      <div class="choice-lbl">🏠 家賃を値上げする（対象 ${_raise.list.length}室）</div>
+      <div class="choice-eff">月の家賃収入 +¥${_raise.total.toLocaleString()}（予定）（次の画面で確認できます）</div>
+    </button>` : `
+    <button class="choice-btn" disabled style="opacity:.55;cursor:not-allowed">
+      <div class="choice-lbl">🏠 家賃の値上げ（対象 0室）</div>
+      <div class="choice-eff">${aptRaiseNoneReason(_raise)}</div>
+    </button>`;
 
   const _reasons = analyzeCashCrisisReasons();
   const _reasonsHtml = _reasons.map(r=>`<li style="margin-bottom:4px">■ ${r}</li>`).join('');
@@ -15341,10 +15821,7 @@ function showBankruptcyCrisisModal(){
           <div class="choice-lbl">👤 スタッフを1名解雇して固定費を下げる</div>
           <div class="choice-eff">${_fireEffHtml} / スタッフ満足-30 / 地域評価-15</div>
         </button>
-        <button class="choice-btn" onclick="resolveBankruptcy('rent_up')">
-          <div class="choice-lbl">🏠 家賃を値上げして収入を増やす（全室+¥5,000）</div>
-          <div class="choice-eff">月収アップ / 退去リスクが上がります（空室増の可能性）</div>
-        </button>
+        ${rentUpBtn}
         ${sellStoreBtn}
         ${sellBuildingBtn}
         <button class="choice-btn" onclick="resolveBankruptcy('close')" style="border-color:#C62828">
@@ -15355,7 +15832,35 @@ function showBankruptcyCrisisModal(){
     </div>`;
   document.getElementById('event-modal').style.display = 'flex';
 }
+// 資金危機で値上げする前に、対象の部屋と影響を示す
+function openCrisisRaiseConfirm(){
+  const p = aptRaisePlan();
+  if(!p.list.length) return showBankruptcyCrisisModal();
+  const row = (k, v) => '<div style="display:flex;justify-content:space-between;gap:10px;font-size:13px;padding:6px 0;border-bottom:1px solid var(--border)"><span>' + k + '</span><strong style="white-space:nowrap">' + v + '</strong></div>';
+  const risk = p.list.filter(x => x.risk).length, leaving = p.list.filter(x => x.leaving).length;
+  const rooms = p.list.map(x => '<div style="padding:5px 0;border-bottom:1px solid var(--border)"><strong>' + x.b.name + ' ' + x.r.num + '号室</strong>（' + x.r.tenant.name + 'さん）' + (x.leaving ? '・退去予定' : '')
+    + '<br>' + fmt(x.from) + ' → ' + fmt(x.to) + '　満足度 ' + x.satFrom + '% → ' + x.satTo + '%</div>').join('');
+  document.getElementById('event-modal-body').innerHTML = '<div style="padding:4px">'
+    + '<div style="font-size:16px;font-weight:700;text-align:center;margin-bottom:12px">🏠 家賃を値上げしますか</div>'
+    + '<div style="background:var(--warm);border-radius:12px;padding:12px;text-align:center;margin-bottom:10px">'
+      + '<div style="font-size:11px;color:var(--muted)">月の家賃収入の増加（予定）</div>'
+      + '<div style="font-size:24px;font-weight:700">+¥' + p.total.toLocaleString() + '</div>'
+      + '<div style="font-size:11px;color:var(--muted)">値上げする部屋 ' + p.list.length + '室</div></div>'
+    + row('満足度が下がる部屋', p.list.filter(x => x.satTo < x.satFrom).length + '室')
+    + row('退去の恐れがある部屋', risk + '室')
+    + (leaving ? row('うち退去予定の部屋', leaving + '室') : '')
+    + '<div style="font-size:11px;color:var(--muted);line-height:1.8;margin:8px 0">現金はすぐには増えません。値上げした部屋は、1年間もう値上げできません。退去があると、増加額は予定より少なくなります。</div>'
+    + '<details style="font-size:12px;line-height:1.6;margin-bottom:12px"><summary style="cursor:pointer;font-weight:700;color:var(--gr3);padding:6px 0">詳しく見る（部屋ごと）</summary>' + rooms + '</details>'
+    + '<div style="display:flex;flex-direction:column;gap:8px">'
+      + '<button class="choice-btn" onclick="resolveBankruptcy(\'rent_up\')" style="text-align:center"><div class="choice-lbl" style="color:var(--orange)">' + p.list.length + '室を値上げする</div></button>'
+      + '<button class="choice-btn" onclick="showBankruptcyCrisisModal()" style="text-align:center"><div class="choice-lbl">戻る</div></button>'
+    + '</div></div>';
+  document.getElementById('event-modal').style.display = 'flex';
+  _aptModalTop();
+}
 function resolveBankruptcy(choice){
+  if(choice === 'rent_up' && !aptRaisePlan().list.length) return showBankruptcyCrisisModal();   // 対象がなければ何もせず、選び直す
+  if(choice === 'sell_building' && (!_aptSaleTarget || aptSaleBlock(_aptSaleTarget, true))) return showBankruptcyCrisisModal();
   document.getElementById('event-modal').style.display = 'none';
   if(choice === 'fire'){
     if(G.staff.length > 0){
@@ -15367,10 +15872,11 @@ function resolveBankruptcy(choice){
       notify(`${fired.name}を解雇しました`,'warn');
     }
   } else if(choice === 'rent_up'){
-    G.buildings.forEach(b=>b.rooms.forEach(r=>{ r.rent += 5000; }));
-    addNews('🏠 全室家賃+¥5,000（退去リスク増）');
+    const p = aptRaisePlan();
+    p.list.forEach(x => _aptApplyRaise(x.b, x.r, x.to));
+    addNews(`🏠 ${p.list.length}室の家賃を値上げ（月+¥${p.total.toLocaleString()}）`);
     addStory('苦肉の策で家賃を値上げした。入居者たちの顔が険しくなった。','normal');
-    notify('全室家賃+5,000（退去リスク上昇）','warn');
+    notify(`${p.list.length}室の家賃を値上げしました（月+¥${p.total.toLocaleString()}）`,'warn');
   } else if(choice === 'ad_stop'){
     G.stores.forEach(s=>{
       s.newCustomers=Math.max(2,(s.newCustomers||s.customers||0)-5);
@@ -15401,14 +15907,12 @@ function resolveBankruptcy(choice){
       notify('2号店を売却（+¥80万）','warn');
     }
   } else if(choice === 'sell_building'){
-    if(G.buildings.length >= 2){
-      const soldBuilding = G.buildings.splice(1, 1)[0];
-      const tenantCount = soldBuilding.rooms.filter(r => r.tenant).length;
-      G.money += 1500000;
+    const b = _aptSaleTarget, amount = aptSellPrice(b, true);
+    _aptSaleTarget = null;
+    if(_aptCompleteSale(b, amount, true)){
       G.creditScore = Math.max(0, G.creditScore - 10);
-      addNews(`🏢 2号棟を売却（+¥150万・入居者${tenantCount}名退去）`);
-      addStory(`アパートの一棟を売った。入居者には退去をお願いした。田中さんたちはどこへ行くのだろう。`, 'normal');
-      notify('2号棟を売却（+¥150万）','warn');
+      notify(`${b.name}を緊急売却（+${_aptSaleYen(amount)}）`,'warn');
+      updateHeader(); saveGame();
     }
   } else if(choice === 'close'){
     showClosureEnding();
@@ -15630,6 +16134,7 @@ function _advanceDayCore(){
     if(G.tut.daysAdvanced>=3) tutCheckMission('advance');
   }
   const _dayCalc2 = calcDailyRevenue();
+  _aptLedgerDay();
   const {rev,exp,profit,ingredientCost:_dailyIngCost2}=_dayCalc2;
   _lastDayStoreRev = _dayCalc2.storeRev;   // 日次の売上表示(showDayFlash)用。保存しない一時値
   G._totalMaikonSold = (G._totalMaikonSold||0) + G.stores.reduce((sum,s)=>sum+(s.customers||0),0);
@@ -16391,6 +16896,11 @@ function chooseEvent(idx, useFatigue){
     }
   }
   if(_choiceCost > 0) G.money -= _choiceCost;
+  // 物件別収支: 大家の案件で支払った費用(原状回復は発注側、物件の購入は購入側で記録)
+  if(_choiceCost > 0 && !fx.repairOrder && !fx.newBuilding && (ev.domain === 'landlord' || getCaseLocation(ev) === 'apt')){
+    const _lbi = ev._aptTgt ? ev._aptTgt.bi : (Number.isInteger(ev._fbi) ? ev._fbi : (G.buildings.length === 1 ? 0 : null));
+    _aptLedgerSpend(_lbi, 'repair', _choiceCost, ev.title);
+  }
   G.totalDecisions = (G.totalDecisions||0) + 1;
   if(fx.hireStaff) G.totalHires = (G.totalHires||0) + 1;
   if(fx.money > 0 && ev.id === 'narita_loan') G.loanCount = (G.loanCount||0) + 1;
@@ -16472,7 +16982,7 @@ function chooseEvent(idx, useFatigue){
   if(fx.monthlyBonus) G.stores[0].monthlyBonus=(G.stores[0].monthlyBonus||0)+fx.monthlyBonus;
   if(fx.money) G.money += fx.money;
   if(fx.credit) G.creditScore = Math.max(0, Math.min(100, G.creditScore + fx.credit));
-  if(fx.newBuilding && G.money>0) addBuilding();
+  if(fx.newBuilding) addBuilding(_choiceCost);   // 資金の確認は冒頭で済んでいる(ちょうど使い切る場合も建物を追加する)
   if(fx.hireStaff === 'midori'){ hireMidori(); }
   if(fx.showMidoriInterview){ setTimeout(showMidoriInterviewModal, 400); }
   if(fx.hireArubaito){    setTimeout(showArubaitoModal,    400); }
@@ -16968,6 +17478,8 @@ function chooseEvent(idx, useFatigue){
   if(fx.approveRoom){
     const {bi, ri, applicant} = fx.approveRoom;
     const r = G.buildings[bi].rooms[ri];
+    const _offer = ev._aptTgt && ev._aptTgt.rent;
+    if(Number.isFinite(_offer) && roomIsLettable(r) && r.rent > _offer){ r.rent = _offer; addNews('📋 ' + r.num + '号室は、申込時の賃料 ' + fmt(_offer) + ' で契約します'); }
     // 部屋の状態を再確認(修繕待ち・工事中・すでに入居中の部屋には入居させない)し、グレードに応じた満足度で入居させる
     if(aptMoveIn(r, { name:applicant.name, age:applicant.age, type:applicant.type, bio:'', dream:'', event:null })){
       G._totalHouseholds = (G._totalHouseholds||0) + 1;
@@ -17090,8 +17602,8 @@ function chooseEvent(idx, useFatigue){
   }
 }
 
-function addBuilding(){
-  const id=G.buildings.length+1;
+function addBuilding(price){
+  const id=Math.max(0, ...G.buildings.map(b => b.id || 0), ...(G.aptSold || []).map(e => e.id || 0)) + 1;   // 売却後も号数が重ならないようにする
   const names=['昆布荘','発酵テラス','地域の家','舞昆ヴィレッジ','縁の家'];
   const n=names[Math.floor(Math.random()*names.length)];
   G.buildings.push({
@@ -17102,8 +17614,11 @@ function addBuilding(){
       {num:'103',tenant:null,rent:50000,satisfaction:0,seeking:false},
       {num:'104',tenant:null,rent:50000,satisfaction:0,seeking:false},
     ],
-    monthlyMaintenance:60000
+    monthlyMaintenance:APT_BUY.small.maint,
+    price:price > 0 ? price : undefined   // 支払った額だけを記録する(売却額の基準)
   });
+  if(price > 0) G.aptBuyTotal = (G.aptBuyTotal || 0) + price;   // 購入に使ったお金の累計(売却しても減らさない)
+  _aptLedgerSpend(G.buildings.length - 1, 'invest', price, '物件の購入');
   addStory(`新しい物件「${n}${id}号棟」を取得した。空き家が生まれ変わる。`, 'highlight');
   addNews(`🏢 「${n}${id}号棟」を取得！`);
 }
@@ -19422,7 +19937,7 @@ function _aptDraftRent(bi,ri){
   const b=G.buildings[bi], r=b.rooms[ri];
   if(!_aptDraft || _aptDraft.bi!==bi || _aptDraft.ri!==ri){
     // 初期値は参考賃料(グレード設定済みの部屋)。旧セーブの部屋(グレード未設定)は現在の賃料を初期値にし、参考賃料は別に示す
-    _aptDraft = { bi, ri, rent: (r.grade===0||r.grade===1||r.grade===2) ? aptRefRent(b,r) : r.rent };
+    _aptDraft = { bi, ri, rent: (r.grade===0||r.grade===1||r.grade===2) ? aptRefRent(b,r) : Math.min(r.rent, aptRentCap(b,r)) };
   }
   return _aptDraft.rent;
 }
@@ -19430,7 +19945,7 @@ function aptDraftAdj(bi,ri,d){   // 募集前の賃料調整はAPを使わない
   const r=G.buildings[bi].rooms[ri];
   if(!roomIsLettable(r) || r.seeking){ closeActionModal(); return; }
   _aptDraftRent(bi,ri);
-  _aptDraft.rent = Math.max(30000, Math.min(120000, _aptDraft.rent + d));
+  _aptDraft.rent = Math.max(30000, Math.min(aptRentCap(G.buildings[bi], r), _aptDraft.rent + d));
   openRentModal(bi,ri,true);   // 詳細の開閉状態は維持する
 }
 // 募集賃料の見込み表示: 賃料比 → 6段階のゲージ+同じ段階数の評価(申込確率の区分と一致)。目安日数は実際の申込確率・評判・救済条件(aptApplyInfo)から算出した「申込が届くまでの期待値」
@@ -19438,8 +19953,14 @@ const _APT_DEMAND = [
   { n:6, t:'とても決まりやすい', c:'#3f8f4f' }, { n:5, t:'決まりやすい', c:'#5aa05a' }, { n:4, t:'ふつう', c:'#b8a21c' },
   { n:3, t:'決まりにくい', c:'#d08a2a' }, { n:2, t:'かなり決まりにくい', c:'#c8642a' }, { n:1, t:'ほぼ決まらない', c:'#b5432a' }
 ];
-function _aptDemand(ratio){
-  return ratio <= 0.90 ? _APT_DEMAND[0] : ratio <= 1.00 ? _APT_DEMAND[1] : ratio <= 1.05 ? _APT_DEMAND[2] : ratio <= 1.10 ? _APT_DEMAND[3] : ratio <= 1.20 ? _APT_DEMAND[4] : _APT_DEMAND[5];
+function _aptDemand(ratio){ return _APT_DEMAND[[0, 1, 3, 4, 5][_aptBandIndex(ratio)]]; }
+// 家賃の区分が入居後に与える影響(通常表示は一言、数値は「詳しく見る」)
+function _aptRentEffectHtml(b, r, rent){
+  const i = _aptBandIndex(rent / aptRefRent(b, r));
+  const row = (k, v, c) => '<div style="display:flex;justify-content:space-between;gap:8px;font-size:13px;padding:4px 0;border-bottom:1px solid var(--border)"><span>' + k + '</span><strong style="color:' + c + '">' + v + '</strong></div>';
+  const col = i <= 1 ? 'var(--gr3)' : '#b5532a';
+  return '<div style="margin:2px 0 4px">' + row('😊 入居後の満足度', ['高めから', '通常', '少し低めから', '低めから', 'かなり低め'][i], col) +
+    row('🚪 家賃が理由の退去', ['起こりません', '起こりません', 'ときどき', '起こりやすい', 'とても起こりやすい'][i], col) + '</div>';
 }
 let _aptRentMore = false;   // 募集画面の「詳しく見る」の開閉(賃料を変えて画面を描き直しても維持)
 function _aptRentDetailHtml(b, r, rent, i){
@@ -19452,6 +19973,7 @@ function _aptRentDetailHtml(b, r, rent, i){
     row('地域の評判の影響', '評判が高いほど、基本の確率が上がります（現在の基本確率：1日あたり' + Math.round(base * 100) + '%）。') +
     row('目安日数の算出', '現在の賃料での確率は1日あたり約' + (i.p * 100).toFixed(1) + '%。ここから申込が届くまでの平均日数（期待値）として「' + d + '」を出しています。' +
       (i.cap ? i.cap + '日たっても申込がない場合は、申込が1件届くしくみがあります。' : 'この賃料では、申込が届くまでの救済はありません。') + '実際の日数は前後します。') +
+    row('入居後への影響', (band => (band.q ? '満足度の上限は' + band.ceil + '%。入居3か月後から、毎月' + +(band.q * 100).toFixed(1) + '%の確率で「家賃の負担」による退去のお申し出があります(予告から14日)。' : '満足度の上限や、家賃が理由の退去はありません。') + '参考賃料の1.35倍(' + fmt(aptRentCap(b, r)) + ')が上限です。')(APT_RENT_BANDS[_aptBandIndex(i.ratio)])) +
     row('ご注意', '目安日数は「申込が届くまで」の期待値です。入居が決まる日ではありません。') +
     '<div>この賃料で入居した場合の、1室の年間家賃収入：<strong>' + fmt(rent * 12) + '</strong></div></div>';
 }
@@ -19471,6 +19993,8 @@ function _aptRentPanel(b, r, rent, note){
     '<div style="display:flex;justify-content:space-between;font-size:10px;color:var(--muted);margin:2px 1px 10px"><span>決まりにくい</span><span>決まりやすい</span></div>' +
     '<div style="text-align:center;margin-bottom:2px"><span style="font-size:13px">📨 申込が届くまで　</span><strong style="font-size:18px">' + days + '</strong></div>' +
     '<div style="text-align:center;font-size:11px;color:var(--muted);margin-bottom:4px">※ 申込が届くまでの目安です。入居が決まる日ではありません</div>' +
+    _aptRentEffectHtml(b, r, rent) +
+    (rent > aptRentCap(b, r) ? '<div style="font-size:12px;color:#b5532a;margin:4px 0">いまの掲示は上限(' + fmt(aptRentCap(b, r)) + ')を超えています。このまま掲示できますが、申込はほとんど届きません。</div>' : '') +
     '<div style="text-align:center"><button type="button" class="apt-more-btn" onclick="aptToggleMore(this)" style="border:none;background:none;color:var(--gr3);font-size:13px;font-weight:700;padding:8px 10px;cursor:pointer;min-height:36px">' + (_aptRentMore ? '詳細を閉じる ▴' : '詳しく見る ▾') + '</button></div>' +
     _aptRentDetailHtml(b, r, rent, i) + '</div>';
 }
@@ -19485,7 +20009,8 @@ function openRentModal(bi,ri,keepMore){
     // 空室(未募集・募集中): 参考賃料・募集賃料・差額・申込の見込みを整理して表示。賃料を上下させるとゲージと評価が変わる
     const shown = draft!=null ? draft : r.rent;
     const ap = draft!=null ? '' : '（AP -10）';
-    const dn = Math.max(30000,shown-5000), up = Math.min(120000,shown+5000);
+    const rcap = aptRentCap(b,r), atCap = shown >= rcap;
+    const dn = Math.max(30000,shown-5000), up = atCap ? shown : Math.min(rcap,shown+5000);
     const stepBtn = (lbl, sub, js) => `<button class="choice-btn" style="flex:1;padding:12px 6px;text-align:center" onclick="${js}"><div class="choice-lbl" style="font-size:16px">${lbl}</div><div class="choice-eff" style="margin-top:2px;font-size:11px">${sub}</div></button>`;
     showActionModal(`
       <div class="modal-title">🏠 ${r.num}号室</div>
@@ -19493,8 +20018,8 @@ function openRentModal(bi,ri,keepMore){
       ${_aptRentPanel(b,r,shown, draft!=null?'調整中：確定するまで AP はかかりません':'')}
       <div style="display:flex;gap:8px;margin-bottom:10px">
         ${draft!=null
-          ? stepBtn('▼ '+fmt(dn),'安くする','aptDraftAdj('+bi+','+ri+',-5000)') + stepBtn('▲ '+fmt(up),'高くする','aptDraftAdj('+bi+','+ri+',5000)')
-          : stepBtn('▼ '+fmt(dn),'値下げ'+ap,'setRent('+bi+','+ri+','+(r.rent-5000)+');closeActionModal()') + stepBtn('▲ '+fmt(up),'値上げ'+ap,'setRent('+bi+','+ri+','+(r.rent+5000)+');closeActionModal()')}
+          ? stepBtn('▼ '+fmt(dn),'安くする','aptDraftAdj('+bi+','+ri+',-5000)') + (atCap ? stepBtn('▲ 上限','参考の1.35倍','') : stepBtn('▲ '+fmt(up),'高くする','aptDraftAdj('+bi+','+ri+',5000)'))
+          : stepBtn('▼ '+fmt(dn),'値下げ'+ap,'setRent('+bi+','+ri+','+(r.rent-5000)+');closeActionModal()') + (atCap ? stepBtn('▲ 上限','参考の1.35倍','') : stepBtn('▲ '+fmt(up),'値上げ'+ap,'setRent('+bi+','+ri+','+up+');closeActionModal()'))}
       </div>
       <div class="modal-choices">
         ${draft!=null
@@ -19506,21 +20031,34 @@ function openRentModal(bi,ri,keepMore){
     return;
   }
   const noticeHtml = r.nt ? `<div class="modal-body" style="color:#b26a00">📮 ${_aptDateLabel(r.nt.leaveDay)}ごろ退去予定（${r.nt.reason}）。それまでは入居中で、家賃も入ります。</div>` : '';
+  const ref = aptRefRent(b,r), pct = Math.round((r.rent/ref - 1) * 100), lock = aptRaiseLock(r), rcap = aptRentCap(b,r);
+  const up = Math.min(rcap, r.rent+5000), drop = aptRaiseSatDrop(ref, r.rent, up), after = Math.max(0, Math.round(r.satisfaction) - drop);
+  const upBand = _aptBandIndex(up/ref);
+  const raiseBtn = b.sale
+    ? `<button class="choice-btn" disabled style="opacity:.55"><div class="choice-lbl">値上げはできません</div><div class="choice-eff">この建物は売却の手続き中です</div></button>`
+    : lock > 0
+    ? `<button class="choice-btn" disabled style="opacity:.55"><div class="choice-lbl">値上げはまだできません</div><div class="choice-eff">入居・前回の値上げから1年後（あと${lock}日）</div></button>`
+    : r.rent >= rcap
+    ? `<button class="choice-btn" disabled style="opacity:.55"><div class="choice-lbl">値上げの上限です</div><div class="choice-eff">参考賃料の1.35倍（${fmt(rcap)}）</div></button>`
+    : `<button class="choice-btn" onclick="setRent(${bi},${ri},${up});closeActionModal()">
+        <div class="choice-lbl">¥${up.toLocaleString()}に値上げ</div>
+        <div class="choice-eff">満足度 ${Math.round(r.satisfaction)}% → ${after}%${after < 45 ? '（退去の恐れ）' : ''} ／ ${['家賃が理由の退去は起きません','家賃が理由の退去は起きません','ときどき退去の恐れ','退去されやすくなります','とても退去されやすくなります'][upBand]}（AP -10）</div>
+      </button>`;
+  const retain = (r.nt && r.nt.price) ? `<button class="choice-btn choice-btn-primary" onclick="setRent(${bi},${ri},${ref});closeActionModal()">
+        <div class="choice-lbl">¥${ref.toLocaleString()}に下げて引き止める</div><div class="choice-eff" style="color:inherit">退去の予告を取り消します（AP -10）</div></button>` : '';
   showActionModal(`
     <div class="modal-title">🏠 ${r.num}号室</div>
     ${_aptRoomInteriorHtml(r)}
     <div class="card-story"><strong>${t.name}</strong>（${t.age||'?'}歳・${t.type}）<br>${t.bio}<br><br><em>${t.dream}</em></div>
     ${noticeHtml}
-    <div class="modal-body">賃料: <strong>${fmt(r.rent)}/月</strong><br>満足度: ${Math.round(r.satisfaction)}%<br><small>⚠️ 値上げすると退去リスクが増えます</small></div>
+    <div class="modal-body">賃料: <strong>${fmt(r.rent)}/月</strong>　<small>参考賃料 ${fmt(ref)}（${pct > 0 ? '+' : pct < 0 ? '−' : '±'}${Math.abs(pct)}%）</small><br>満足度: ${Math.round(r.satisfaction)}%</div>
     <div class="modal-choices">
+      ${retain}
       <button class="choice-btn" onclick="setRent(${bi},${ri},${r.rent-5000});closeActionModal()">
         <div class="choice-lbl">¥${(r.rent-5000).toLocaleString()}に値下げ</div>
-        <div class="choice-eff">入居率↑ 収益↓ 満足度UP（AP -10）</div>
+        <div class="choice-eff">収益↓ 満足度UP（AP -10）</div>
       </button>
-      <button class="choice-btn" onclick="setRent(${bi},${ri},${r.rent+5000});closeActionModal()">
-        <div class="choice-lbl">¥${(r.rent+5000).toLocaleString()}に値上げ</div>
-        <div class="choice-eff">収益↑ 退去リスク↑（AP -10）</div>
-      </button>
+      ${retain ? '' : raiseBtn}
       <button class="choice-btn" onclick="closeActionModal()"><div class="choice-lbl">現状維持</div><div class="choice-eff"></div></button>
     </div>
     ${_aptRoomHistoryHtml(r)}
@@ -19568,6 +20106,7 @@ function _startRecruitingAllVacant(){
   if(!useAP(10, '入居者募集・書類作成')) return;
   _targets.forEach(({b, r}) => {
     if(r.grade===0||r.grade===1||r.grade===2) r.rent = aptRefRent(b, r);   // まとめて募集は参考賃料で(グレード設定済みの部屋のみ)
+    else r.rent = Math.min(r.rent, aptRentCap(b, r));
     r.seeking = true; r.seekSince = _aptTd(); r.lastApplyDay = null;
     addNews(`📋 ${b.name} ${r.num}号室 入居者募集開始（賃料 ${fmt(r.rent)}/月）`);
   });
@@ -19588,7 +20127,7 @@ function startRecruiting(bi,ri,rent){
   if(!useAP(10, '入居者募集・書類作成', ()=>startRecruiting(bi,ri,rent))) return;
   const _bfAp=G.ap;
   const r = G.buildings[bi].rooms[ri];
-  if(Number.isFinite(rent)) r.rent = Math.max(30000, Math.min(120000, rent));
+  r.rent = Math.max(30000, Math.min(aptRentCap(G.buildings[bi], r), Number.isFinite(rent) ? rent : r.rent));
   r.seeking = true; r.seekSince = _aptTd(); r.lastApplyDay = null;
   _aptDraft = null;
   addNews(`📋 ${G.buildings[bi].name} ${r.num}号室 入居者募集開始（賃料 ${fmt(r.rent)}/月）`);
@@ -19606,16 +20145,28 @@ function startRecruiting(bi,ri,rent){
 }
 
 function setRent(bi,ri,newRent){
+  const b=G.buildings[bi], r=b.rooms[ri];
+  const old=r.rent, ref=aptRefRent(b,r);
+  let next=Math.max(30000,Math.min(120000,newRent));
+  if(next>old){
+    if(b.sale){ notify('売却の手続き中は値上げできません','warn'); return; }
+    const lock=aptRaiseLock(r);
+    if(lock>0){ notify('値上げは、入居または前回の値上げから1年後にできます（あと' + lock + '日）','warn'); return; }
+    next=Math.min(next, Math.max(old, aptRentCap(b,r)));
+    if(next<=old){ notify('募集家賃の上限（参考賃料の1.35倍）です','warn'); return; }
+  } else if(next===old) return;
   if(!useAP(10, '賃料変更・書類', ()=>setRent(bi,ri,newRent))) return;
-  const r=G.buildings[bi].rooms[ri];
-  const old=r.rent;
-  r.rent=Math.max(30000,Math.min(120000,newRent));
-  if(newRent>old){
-    if(r.tenant) r.satisfaction=Math.max(0,r.satisfaction-18);   // 空室・募集中の部屋の賃料変更では、満足度は変えない
+  if(next>old){
+    _aptApplyRaise(b,r,next);
     scoreOwner(1,'rent_up');
     notify(`${r.num}号室 ${fmt(r.rent)}に値上げ`,'warn');
   } else {
-    if(r.tenant) r.satisfaction=Math.min(100,r.satisfaction+10);
+    r.rent=next;
+    if(r.tenant){
+      r.satisfaction=Math.min(100,r.satisfaction+10);
+      if(r.tenant.raise) r.tenant.raise.size=0;   // 値下げしたら、値上げによる退去の上乗せは解消(次の値上げまでの1年は変わらない)
+      if(r.nt && r.nt.price && next<=ref*1.05){ r.nt=null; addNews('🤝 ' + r.tenant.name + 'さん（' + r.num + '号室）が、引き続き住んでくださることになりました'); }
+    }
     scoreOwner(3,'rent_down');
     notify(`${r.num}号室 ${fmt(r.rent)}に値下げ`);
   }
@@ -19624,20 +20175,260 @@ function setRent(bi,ri,newRent){
     tutCheckMission('vacancy');
     tutCompleteStep('vacancy');
   }
+  updateHeader(); renderTab();
+}
+// 購入できる物件(Phase 5A)。維持費は価格から計算せず、ここで指定する(画面の表示と実際の支出が同じ値)
+const APT_BUY = {
+  small: { key:'small', name:'小型アパート', rooms:4, price:3600000, maint:60000 },
+  mid:   { key:'mid',   name:'中型アパート', rooms:8, price:7200000, maint:120000 }
+};
+const APT_NEW_ROOM_RENT = 50000;          // 購入した物件の1室の参考賃料(グレード標準)
+// ═══════════ 物件の売却(オーナーチェンジ) ═══════════
+// 入居者は退去せず、新しい大家に引き継ぐ。通常の売却は物件タブから依頼して30日後に引き渡し、緊急売却は資金危機の画面から即日。
+// 手続き中は b.sale = { od:依頼日, ed:引き渡し日, price:受取額 }。手放した物件は G.aptSold に収支の記録ごと残す。
+const APT_SELL_RATE = 0.8;                // 通常の売却 = 支払った購入価格の8割
+const APT_SELL_RATE_URGENT = 0.7;         // 緊急売却 = 支払った購入価格の7割
+const APT_SELL_LEGACY = 1500000;          // 購入価格の記録がない物件は、経過措置として通常・緊急とも150万円
+const APT_SALE_DAYS = 30;                 // 通常の売却の、依頼から引き渡しまでの日数
+let _aptSaleTarget = null;                // 確認画面で対象にしている建物(号数は重なることがあるので、建物そのものを持つ)
+function aptSellPrice(b, urgent){ return (b && b.price > 0) ? Math.round(b.price * (urgent ? APT_SELL_RATE_URGENT : APT_SELL_RATE)) : APT_SELL_LEGACY; }
+function _aptSaleBasis(b, urgent){ return b.price > 0 ? '購入価格 ' + _aptSaleYen(b.price) + ' の' + Math.round((urgent ? APT_SELL_RATE_URGENT : APT_SELL_RATE) * 10) + '割' : '購入価格の記録がない物件の一律の金額'; }
+function _aptSaleYen(n){ return (n < 0 ? '−¥' : '¥') + Math.abs(Math.round(n)).toLocaleString(); }
+// 売れない理由(null=売れる)。urgent は資金危機の緊急売却
+function aptSaleBlock(b, urgent){
+  const i = (G.buildings || []).indexOf(b);
+  if(i < 0) return 'この物件は手元にありません';
+  if(i === 0) return '桜橋ハイツは手放せません';
+  if(aptExtWorking(b)) return '改修の工事が終わるまで手放せません';
+  if(!urgent){
+    if(b.sale) return 'すでに売却の手続き中です';
+    if(G.money < 0) return '現金がマイナスの間は、通常の売却を依頼できません';
+  }
+  return null;
+}
+// 建物を手放す。建物は番号で参照されているため、表示中の建物と、未処理・順番待ちの案件を合わせて直す
+function _aptRemoveBuilding(idx){
+  const sold = G.buildings.splice(idx, 1)[0];
+  G.selBuilding = G.selBuilding === idx ? 0 : (G.selBuilding > idx ? G.selBuilding - 1 : (G.selBuilding || 0));
+  _aptDraft = null; _aptLedgerUI.idx = null;
+  const seen = new Set();
+  const shift = o => {   // 後ろの建物を指す番号を1つ詰める
+    if(!o || typeof o !== 'object' || seen.has(o)) return;
+    seen.add(o);
+    Object.keys(o).forEach(k => {
+      if((k === 'bi' || k === '_fbi' || k === '_targetBi' || k === 'building') && typeof o[k] === 'number'){ if(o[k] > idx) o[k]--; }
+      else shift(o[k]);
+    });
+  };
+  // 建物の番号を含む案件ID(申込・原状回復・整備や改修の感謝と完了報告)
+  const ID = /^(apply|repair|aptupg_thanks|aptext_thanks|aptext_done)_(\d+)_(.+)$/, stamp = 'sold' + _aptTd() + '_';
+  const keep = c => {   // false = 手放した建物の案件
+    const t = _aptTgtOf(c), m = c.id ? ID.exec(c.id) : null;
+    const bi = [t && t.bi, c._fbi, c._targetBi, c._fujiiUpg && c._fujiiUpg.bi, c._fujiiExt && c._fujiiExt.bi, c._aptUpgThanks && c._aptUpgThanks.bi, m && +m[2]].find(v => typeof v === 'number' && v >= 0);
+    if(bi === undefined || bi < idx) return true;
+    if(bi === idx){ if(m) c.id = stamp + c.id; return false; }   // 後ろの建物の案件とIDが重ならないように退避する
+    if(m) c.id = m[1] + '_' + (bi - 1) + '_' + m[3];
+    shift(c);
+    return true;
+  };
+  (G.cases || []).forEach(c => { if(!keep(c)) c.resolved = true; });   // 解決済みの案件もIDを直す(同じIDの新しい案件が出せなくならないように)
+  if(G._sched && Array.isArray(G._sched.backlog)) G._sched.backlog = G._sched.backlog.filter(m => !m || !m.c || keep(m.c));
+  _schedRaw = _schedRaw.filter(c => keep(c));
+  return sold;
+}
+// 引き渡し。入居者は部屋ごと引き継ぐ(退去の処理はしない)。二重に呼ばれても、手元にない建物は何もしない
+function _aptCompleteSale(b, amount, urgent){
+  const idx = G.buildings.indexOf(b);
+  if(idx < 1) return false;
+  const names = b.rooms.filter(r => r.tenant).map(r => r.tenant.name);
+  const ledger = _aptLedgerOf(b);
+  delete b.sale;
+  _aptRemoveBuilding(idx);
+  if(!Array.isArray(G.aptSold)) G.aptSold = [];
+  G.aptSold.push({ id:b.id, name:b.name, rooms:b.rooms.length, td:_aptTd(), amount, urgent:!!urgent, price:b.price > 0 ? b.price : null, names, ledger });
+  G.money += amount;
+  addNews('🤝 ' + b.name + 'を売却（+' + _aptSaleYen(amount) + '）。' + (names.length ? '入居中の' + names.length + '世帯は、そのまま新しい大家さんに引き継ぎました' : '建物を新しい大家さんに引き継ぎました'));
+  addStory(b.name + 'を、新しい大家さんに引き継いだ。' + (names.length ? '住んでいる皆さんは、これまでどおりの部屋で暮らしている。' : ''), 'normal');
+  addHistory('🤝', b.name + ' 売却');
+  return true;
+}
+function _aptSaleTick(td){   // 日次: 引き渡し日になった通常の売却を完了する
+  (G.buildings || []).slice(1).forEach(b => {
+    if(!b.sale || td < b.sale.ed) return;
+    const amount = b.sale.price, n = b.rooms.filter(r => r.tenant).length, met = fujiiMet();
+    if(!_aptCompleteSale(b, amount, false)) return;
+    notify('🤝 ' + b.name + 'の引き渡しが終わりました（+' + _aptSaleYen(amount) + '）', 'gold');
+    addCase({ id:'aptsale_done_' + td + '_' + G.aptSold.length, repeatable:false, domain:'landlord', sender:met ? '管理会社（藤井）' : '管理会社', icon:'🤝', apCost:0, expireDays:30, category:'mgmt', _noPend:true,
+      title:b.name + 'の引き渡しが終わりました',
+      body:(met ? '管理会社の藤井さんから、完了の連絡が届きました。' : '管理会社から、完了の連絡が届きました。') + '<br><br>「' + b.name + 'の引き渡し、無事に終わりました。' + (n ? '住んでいる皆さんは、これまでどおりのお部屋で暮らせます。' : '') + '」<br><br>入金: <strong>' + _aptSaleYen(amount) + '</strong>' + (n ? '<br>引き継いだ入居世帯: <strong>' + n + '世帯</strong>' : ''),
+      choices:[{ label:'「ありがとうございました」と伝える', cost:0, noAP:true, effects:{}, label2:'引き渡しを確認', storyTag:'' }] });
+  });
+}
+function _aptSaleNormalize(){   // 読み込み時: 壊れた記録は捨てる
+  if(G.aptSold !== undefined){
+    if(!Array.isArray(G.aptSold)) delete G.aptSold;
+    else G.aptSold = G.aptSold.filter(e => e && typeof e === 'object' && typeof e.name === 'string' && Number.isFinite(e.amount) && Number.isFinite(e.td));
+  }
+  (G.buildings || []).forEach((b, i) => {
+    const s = b && b.sale;
+    if(s !== undefined && (i === 0 || !s || !Number.isFinite(s.od) || !Number.isFinite(s.ed) || !(s.price > 0))) delete b.sale;
+  });
+  _fujiiDropSaleOffers();
+}
+// 売却の手続きに入った建物への提案は取り下げる(残しておくと、ほかの建物への提案が止まるため)
+function _fujiiDropSaleOffers(){
+  (G.cases || []).forEach(c => {
+    const p = c && !c.resolved && (c._fujiiUpg || c._fujiiExt), b = p && (G.buildings || [])[p.bi];
+    if(b && b.sale){ c.resolved = true; c._autoSkipped = true; }
+  });
+}
+// ── 売却の画面 ──
+function _aptSaleRow(k, v){ return '<div style="display:flex;justify-content:space-between;gap:10px;font-size:13px;padding:6px 0;border-bottom:1px solid var(--border)"><span>' + k + '</span><strong style="text-align:right">' + v + '</strong></div>'; }
+function _aptSaleSay(text){   // 藤井さんに会っていれば藤井さん、まだなら管理会社からの説明
+  const met = fujiiMet();
+  return '<div style="display:flex;gap:10px;align-items:flex-start;margin-bottom:12px">' + (met ? '<div style="flex:0 0 auto">' + _fujiiFaceHtml() + '</div>' : '') +
+    '<div style="background:var(--bg2);border-radius:12px;padding:10px 12px;font-size:13px;line-height:1.8;text-align:left;flex:1"><div style="font-size:11px;font-weight:700;color:var(--muted)">' + (met ? '管理会社・藤井さん' : '管理会社') + '</div>' + text + '</div></div>';
+}
+function _aptSaleStayHtml(b){
+  const n = b.rooms.filter(r => r.tenant).length;
+  return '<div style="background:#eef4ea;border:1.5px solid var(--gr2);border-radius:12px;padding:10px 12px;margin-bottom:10px;font-size:13px;line-height:1.8;text-align:left"><strong style="color:var(--gr3)">🤝 オーナーチェンジ</strong><br>' +
+    (n ? '入居中の' + n + '世帯は<strong>引っ越しません</strong>。そのまま住み続けられます。家賃もお部屋も変わらず、新しい大家さんに引き継ぎます。' : '建物を、今の状態のまま新しい大家さんに引き継ぎます。') + '</div>';
+}
+function _aptSaleChangeHtml(b, when){
+  const rent = b.rooms.filter(r => r.tenant).reduce((s, r) => s + r.rent, 0), maint = aptMaint(b), diff = maint - rent;
+  const line = (label, v, color) => '<div style="display:flex;justify-content:space-between;gap:10px;font-size:13px;padding:5px 0"><span>' + label + '</span><strong style="white-space:nowrap;color:' + color + '">' + v + '</strong></div>';
+  return '<div style="border:1px solid var(--border);border-radius:12px;padding:8px 12px;margin:10px 0;text-align:left"><div style="font-size:11px;color:var(--muted);font-weight:700">' + when + 'の毎月の変化</div>' +
+    line('なくなる家賃収入', '−' + _aptSaleYen(rent), '#b5532a') + line('かからなくなる維持費', '+' + _aptSaleYen(maint), 'var(--gr3)') +
+    '<div style="border-top:1px solid var(--border)"></div>' + line('毎月の収支', (diff > 0 ? '+' : diff < 0 ? '−' : '±') + _aptSaleYen(Math.abs(diff)), diff < 0 ? '#b5532a' : 'var(--gr3)') + '</div>';
+}
+function _aptSaleMoney(label, v, sub){ return '<div style="background:var(--warm);border-radius:12px;padding:12px;text-align:center;margin-bottom:10px"><div style="font-size:11px;color:var(--muted)">' + label + '</div><div style="font-size:24px;font-weight:700">' + v + '</div><div style="font-size:11px;color:var(--muted)">' + sub + '</div></div>'; }
+function _aptSaleBtn(label, sub, js, color){ return '<button type="button" class="choice-btn" onclick="' + js + '" style="width:100%;text-align:center;padding:12px"><div class="choice-lbl"' + (color ? ' style="color:' + color + '"' : '') + '>' + label + '</div>' + (sub ? '<div class="choice-eff">' + sub + '</div>' : '') + '</button>'; }
+function openAptSaleTalk(bi){
+  const b = G.buildings[bi], why = b && aptSaleBlock(b, false);
+  if(!b) return;
+  if(why){ notify(why, 'warn'); return; }
+  _aptSaleTarget = b;
+  showActionModal('<div class="modal-title">' + b.name + 'のこと</div>' +
+    _aptSaleSay('手放すのも、大切な経営の判断ですよ。<br>住んでいる方は引っ越さず、<strong>そのまま住み続けられます</strong>。新しい大家さんに引き継ぎます。<br>手続きに' + APT_SALE_DAYS + '日ほどいただきますね。') +
+    '<div class="modal-choices">' + _aptSaleBtn('条件を確認する', '', 'openAptSaleConfirm()') + _aptSaleBtn('今はやめておく', '', 'closeActionModal()') + '</div>');
+}
+function openAptSaleConfirm(){
+  const b = _aptSaleTarget, why = aptSaleBlock(b, false);
+  if(why){ notify(why, 'warn'); closeActionModal(); return; }
+  const price = aptSellPrice(b, false);
+  showActionModal('<div class="modal-title">' + b.name + 'を手放しますか</div>' +
+    _aptSaleMoney('売却代金(引き渡しの日に入金)', _aptSaleYen(price), _aptSaleBasis(b, false)) + _aptSaleStayHtml(b) +
+    _aptSaleRow('現在の手元の現金', _aptSaleYen(G.money)) +
+    _aptSaleRow('引き渡し', APT_SALE_DAYS + '日後(' + _aptDateLabel(_aptTd() + APT_SALE_DAYS) + ')') +
+    _aptSaleRow('それまでの家賃と維持費', 'これまでどおり') +
+    _aptSaleChangeHtml(b, '引き渡し後') +
+    '<div style="font-size:11px;color:var(--muted);line-height:1.8;margin:8px 0">引き渡しの日の前日までの家賃は、月末に入ります。引き渡しまでの間の収支で、現金は変わります。</div>' +
+    '<details style="font-size:12px;line-height:1.8;margin-bottom:12px;text-align:left"><summary style="cursor:pointer;font-weight:700;color:var(--gr3);padding:6px 0">詳しく見る</summary>・引き渡しの前日までは、取り下げできます。<br>・手続き中は、この建物の値上げと整備の発注はできません。<br>・修繕待ちや工事中の部屋は、今の状態のまま引き渡します。支払った費用は戻りません。<br>・募集中の部屋と届いている申込は、引き渡し後は新しい大家さんが対応します。<br>・照明や花壇などの整備は、建物と一緒に引き渡します。</details>' +
+    '<div class="modal-choices">' + _aptSaleBtn(APT_SALE_DAYS + '日後の引き渡しで依頼する', '', 'aptOrderSale()', 'var(--orange)') + _aptSaleBtn('戻る', '', 'closeActionModal()') + '</div>');
+}
+function aptOrderSale(){
+  const b = _aptSaleTarget, why = aptSaleBlock(b, false);
+  if(why){ notify(why, 'warn'); closeActionModal(); return false; }
+  const td = _aptTd();
+  b.sale = { od:td, ed:td + APT_SALE_DAYS, price:aptSellPrice(b, false) };
+  _aptSaleTarget = null;
+  _fujiiDropSaleOffers();
+  addNews('🔑 ' + b.name + 'の売却を依頼しました（引き渡しは' + _aptDateLabel(b.sale.ed) + '。入居者はそのまま住み続けます）');
+  closeActionModal(); renderTab(); saveGame();
+  notify('🔑 ' + b.name + 'の売却を依頼しました', 'gold');
+  return true;
+}
+function openAptSaleCancel(bi){
+  const b = G.buildings[bi];
+  if(!b || !b.sale) return;
+  _aptSaleTarget = b;
+  showActionModal('<div class="modal-title">売却の依頼を取り下げますか</div>' +
+    '<div class="modal-body">' + b.name + 'の引き渡しを取りやめます。費用はかかりません。住んでいる方への影響はありません。</div>' +
+    '<div class="modal-choices">' + _aptSaleBtn('依頼を取り下げる', '', 'aptCancelSale()') + _aptSaleBtn('戻る', '', 'closeActionModal()') + '</div>');
+}
+function aptCancelSale(){
+  const b = _aptSaleTarget;
+  _aptSaleTarget = null;
+  closeActionModal();
+  if(!b || !b.sale || !G.buildings.includes(b)) return false;
+  delete b.sale;
+  addNews('🔑 ' + b.name + 'の売却の依頼を取り下げました');
+  renderTab(); saveGame();
+  return true;
+}
+function _renderAptSaleCard(bi, b){
+  if(!b || bi < 1 || !G.started || !G.tut || G.tut.phase !== 'done') return '';
+  if(b.sale){
+    return '<div class="card" id="apt-sale-card" style="border:2px solid var(--gold2)"><div class="card-ttl">🔑 売却の手続き中</div>' +
+      _aptSaleRow('引き渡しまで', 'あと' + Math.max(0, b.sale.ed - _aptTd()) + '日') + _aptSaleRow('受け取る金額', _aptSaleYen(b.sale.price)) +
+      '<div style="font-size:12px;color:var(--muted);line-height:1.7;margin:8px 0">住んでいる方は、引き渡し後もそのまま住み続けられます。引き渡しまでの家賃と維持費は、これまでどおりです。</div>' +
+      _aptSaleBtn('依頼を取り下げる', '費用はかかりません', 'openAptSaleCancel(' + bi + ')') + '</div>';
+  }
+  const why = aptSaleBlock(b, false);
+  return '<div class="card" id="apt-sale-card"><div class="card-ttl">🔑 この物件のこれから</div>' +
+    '<div style="font-size:12px;color:var(--muted);line-height:1.7;margin-bottom:8px">手放すときは、住んでいる方ごと新しい大家さんに引き継ぎます。</div>' +
+    (why ? '<button type="button" class="choice-btn" disabled style="width:100%;opacity:.55;text-align:center;padding:12px"><div class="choice-lbl">手放すことを相談する</div><div class="choice-eff">' + why + (G.money < 0 ? '。7日続くと出る資金危機の画面で、緊急売却ができます' : '') + '</div></button>'
+         : _aptSaleBtn('手放すことを相談する', '話を聞くだけなら何も変わりません', 'openAptSaleTalk(' + bi + ')')) + '</div>';
+}
+function _renderAptSoldCard(){
+  const list = Array.isArray(G.aptSold) ? G.aptSold : [];
+  if(!list.length) return '';
+  return '<div class="card" id="apt-sold-card"><div class="card-ttl">🗂 手放した物件の記録</div>' + list.slice().reverse().map(e => {
+    const L = e.ledger || {}, years = Object.values(L.years || {});
+    const sum = k => years.reduce((s, y) => s + safeNumber(y && y[k], 0), 0) + safeNumber(L.cur && L.cur[k], 0);
+    const since = L.since ? '第' + L.since.y + '年' + L.since.m + '月' + L.since.d + '日' : '記録開始';
+    const pl = sum('rent') - sum('maint') - sum('repair') - sum('restore');
+    return '<details style="border-bottom:1px solid var(--border);padding:4px 0"><summary style="cursor:pointer;font-size:13px;font-weight:700;padding:8px 0">' + e.name + '（' + _aptDateLabel(e.td) + '・' + _aptSaleYen(e.amount) + '）</summary>' +
+      _aptSaleRow('売却の方法', e.urgent ? '緊急売却' : '通常の売却') + _aptSaleRow('受け取った金額', _aptSaleYen(e.amount)) + _aptSaleRow('購入価格', e.price > 0 ? _aptSaleYen(e.price) : '記録なし') +
+      '<div style="font-size:11px;color:var(--muted);margin:8px 0 2px">持っていた間の収支(' + since + 'から)</div>' +
+      _aptSaleRow('家賃収入', _aptSaleYen(sum('rent'))) + _aptSaleRow('維持費', _aptSaleYen(-sum('maint'))) + _aptSaleRow('修繕費・原状回復費', _aptSaleYen(-(sum('repair') + sum('restore')))) + _aptSaleRow('経営の損益', _aptSigned(pl)) +
+      _aptSaleRow('購入・整備などの支出', _aptSaleYen(-sum('invest'))) + '</details>';
+  }).join('') + '</div>';
+}
+// 確認画面は先頭から表示する(直前の画面のスクロール位置を引き継がない)
+function _aptModalTop(){ for(let e = document.getElementById('event-modal-body'); e; e = e.parentElement) e.scrollTop = 0; }
+// 資金危機の緊急売却: 受取金額と失うものを示す
+function openSellBuildingConfirm(bi){
+  const b = G.buildings[bi];
+  if(!b || aptSaleBlock(b, true)) return showBankruptcyCrisisModal();
+  _aptSaleTarget = b;
+  const price = aptSellPrice(b, true), after = G.money + price;
+  document.getElementById('event-modal-body').innerHTML = '<div style="padding:4px">'
+    + '<div style="font-size:16px;font-weight:700;text-align:center;margin-bottom:12px">🚨 ' + b.name + 'を急いで売りますか</div>'
+    + _aptSaleMoney('今日受け取る金額', _aptSaleYen(price), '緊急売却: ' + _aptSaleBasis(b, true))
+    + _aptSaleStayHtml(b)
+    + _aptSaleRow('引き渡しと入金', '今日')
+    + _aptSaleRow('手元の現金', _aptSaleYen(G.money) + ' → ' + _aptSaleYen(after))
+    + _aptSaleRow('信用度', '−10')
+    + _aptSaleChangeHtml(b, '売却後')
+    + '<div style="font-size:11px;color:var(--muted);line-height:1.8;margin:8px 0 12px">昨日までの家賃は受け取れます(未入金の分は月末に入ります)。今日からの家賃は入りません。整備や改修に使った費用は戻りません。売却は取り消せません。'
+      + (b.sale ? '<br>手続き中の通常の売却(' + _aptSaleYen(b.sale.price) + '・あと' + Math.max(0, b.sale.ed - _aptTd()) + '日)は、取りやめになります。' : '')
+      + (after < 0 ? '<br><strong style="color:#C62828">売却しても、現金はマイナスのままです。</strong>' : '') + '</div>'
+    + '<div style="display:flex;flex-direction:column;gap:8px">'
+      + _aptSaleBtn(_aptSaleYen(price) + 'で今日売る', '', 'resolveBankruptcy(\'sell_building\')', 'var(--orange)')
+      + _aptSaleBtn('戻る', '', 'showBankruptcyCrisisModal()')
+    + '</div></div>';
+  document.getElementById('event-modal').style.display = 'flex';
+  _aptModalTop();
 }
 function openBuyBldModal(){
+  const card = d => {
+    const short = d.price - G.money;
+    const row = (k, v, c) => '<div style="display:flex;justify-content:space-between;gap:8px;font-size:13px;padding:4px 0;border-bottom:1px solid var(--border)"><span>' + k + '</span><strong style="white-space:nowrap;color:' + (c || 'var(--text)') + '">' + v + '</strong></div>';
+    return '<div style="border:1px solid var(--border);border-radius:12px;padding:10px 12px;margin-bottom:10px;text-align:left">' +
+      '<div style="font-size:14px;font-weight:700;margin-bottom:4px">🏢 ' + d.name + '（' + d.rooms + '室）</div>' +
+      row('購入価格', fmt(d.price)) + row('月の維持費', '−' + fmt(d.maint), '#b5532a') + row('満室の家賃収入（月）', fmt(d.rooms * APT_NEW_ROOM_RENT), 'var(--gr3)') + row('回収の目安', '約2年半') +
+      (short > 0
+        ? '<button class="choice-btn" disabled style="width:100%;margin-top:8px;text-align:center;opacity:.55"><div class="choice-lbl">資金が足りません（あと' + fmt(short) + '）</div></button>'
+        : '<button class="choice-btn choice-btn-primary" style="width:100%;margin-top:8px;text-align:center" onclick="buyBuilding(APT_BUY.' + d.key + '.price,APT_BUY.' + d.key + '.rooms);closeActionModal()"><div class="choice-lbl">購入する</div></button>') +
+      '</div>';
+  };
   showActionModal(`
     <div class="modal-title">🏢 物件購入</div>
     <div class="modal-story">空き家を生かすことが、地域を守ることになる。</div>
+    ${card(APT_BUY.small)}${card(APT_BUY.mid)}
+    <div style="font-size:11px;color:var(--muted);text-align:left;margin-bottom:8px">回収の目安は、募集や原状回復、空室の期間も含めた概算です。</div>
     <div class="modal-choices">
-      <button class="choice-btn" onclick="buyBuilding(800000,4);closeActionModal()">
-        <div class="choice-lbl">小型アパート（4室）¥800,000</div>
-        <div class="choice-eff">維持費¥60,000/月</div>
-      </button>
-      <button class="choice-btn" onclick="buyBuilding(1500000,8);closeActionModal()">
-        <div class="choice-lbl">中型アパート（8室）¥1,500,000</div>
-        <div class="choice-eff">維持費¥120,000/月、まとまった収益に</div>
-      </button>
       <button class="choice-btn" onclick="closeActionModal()">
         <div class="choice-lbl">戻る</div><div class="choice-eff"></div>
       </button>
@@ -19647,11 +20438,14 @@ function openBuyBldModal(){
 function buyBuilding(cost,rooms){
   if(G.money<cost){notify('資金不足','warn');return;}
   G.money-=cost;
-  const id=G.buildings.length+1;
+  G.aptBuyTotal = (G.aptBuyTotal || 0) + cost;   // 購入に使ったお金の累計(売却しても減らさない)
+  const id=Math.max(0, ...G.buildings.map(b => b.id || 0), ...(G.aptSold || []).map(e => e.id || 0)) + 1;   // 売却後も号数が重ならないようにする
   const rr=[];
   for(let i=1;i<=rooms;i++) rr.push({num:`${String(i).padStart(2,'0')}`,tenant:null,rent:50000,satisfaction:0,seeking:false});
-  G.buildings.push({id,name:`舞昆アパート${id}号棟`,region:'桜橋区',baseId:null,rows:rr,rooms:rr,monthlyMaintenance:Math.round(cost/12)});
+  const _def = rooms === APT_BUY.mid.rooms ? APT_BUY.mid : APT_BUY.small;
+  G.buildings.push({id,name:`舞昆アパート${id}号棟`,region:'桜橋区',baseId:null,rows:rr,rooms:rr,monthlyMaintenance:_def.maint,price:cost});
   scoreOwner(8,'buy_bld');
+  _aptLedgerSpend(G.buildings.length - 1, 'invest', cost, '物件の購入');
   addHistory('🏢', `舞昆アパート${id}号棟 購入（${rooms}室）`);
   addStory(`新しい物件・舞昆アパート${id}号棟を購入した。空き家が生まれ変わる。`, 'highlight');
   addNews(`🏢 舞昆アパート${id}号棟を購入！`); notify(`🏢 ${id}号棟 購入！`,'gold'); updateHeader();
@@ -21470,8 +22264,10 @@ function renderApt(){
       </div>
       ${aptStateBreakdownHtml(b)}
     </div>
+    ${_renderAptLedgerCard(bi, b)}
     ${_renderAptUpgradeCard(bi, b)}
     ${_renderAptExtCard(bi, b)}
+    ${_renderAptSaleCard(bi, b)}
     <div class="card" id="apt-seek-anchor">
       <div class="card-ttl">🏠 各部屋の住人</div>
       ${b.rooms.map((r,ri)=>{
@@ -21506,6 +22302,7 @@ function renderApt(){
         </div>`;
       }).join('')}
     </div>
+    ${_renderAptSoldCard()}
   `;
 }
 
@@ -21835,6 +22632,13 @@ function renderStory(){
 }
 
 // ─────────── RENDER FINANCE ───────────
+function _aptFinanceBreakdown(total, aptNet){
+  const owners = [G, ...G.buildings].filter(o => o.ledger && o.ledger.cur);
+  const sum = k => owners.reduce((a, o) => a + o.ledger.cur[k], 0), out = sum('repair') + sum('restore'), inv = sum('invest');
+  return '<div style="margin-top:8px;border-top:1px dashed var(--border);padding-top:4px">' +
+    _aptLgRow('うち 🏪 店舗の利益', _aptSigned(total - aptNet)) + _aptLgRow('うち 🏠 家賃 − 維持費', _aptSigned(aptNet)) +
+    _aptLgRow('🔧 今月の修繕・原状回復(月次利益の外)', _aptOut(out)) + (inv ? _aptLgRow('🏗 今月の投資(月次利益の外)', _aptOut(inv)) : '') + '</div>';
+}
 function renderFinance(){
   const {rev,exp,profit}=calcDailyRevenue({forecast:true});
   // P1/P2/P5: calcDailyRevenue() を正として各表示値を逆算分離（二重管理を排除）
@@ -21894,6 +22698,7 @@ function renderFinance(){
           ${fmt(Math.round(profit*30))}
         </div>
       </div>
+      ${_aptFinanceBreakdown(Math.round(profit*30), aptRev - maintCost)}
     </div>
     <div class="metrics-grid">
       <div class="metric-card"><div class="metric-v">${occupancy}%</div><div class="metric-l">アパート入居率</div></div>
@@ -21917,7 +22722,7 @@ function renderFinance(){
 }
 
 // ─────────── ANALYTICS ───────────
-const GAME_VERSION = 'v1.3.0'; // ← バージョン更新時はここだけ変える
+const GAME_VERSION = 'v1.4.0'; // ← バージョン更新時はここだけ変える
 
 // GASのウェブアプリURLをここに設定（空欄ならconsole出力のみ）
 const GAS_URL = 'https://script.google.com/macros/s/AKfycbxM8XA5eI_-DMsLW8iqRnFcu5afp_5c5V7Ltz-PhX4_7pHK4_eXJLO1kgZWudUXApPH/exec';
@@ -23285,6 +24090,9 @@ function _pruneDebugSaves(){
 }
 
 function _normalizeSaveData(){
+  try { _aptLedgerNormalize(); } catch(e){ console.error('[ledger]', e); }
+  _aptSaleNormalize();
+  if(G.buildings && !G.buildings[G.selBuilding]) G.selBuilding = 0;   // 売却後に表示先がなくなったセーブを直す
   // 現金フィールドの復元（cash/moneyどちらかから、どちらも壊れていれば初期値）
   const rawMoney = G.money ?? G.cash;
   G.money = safeNumber(rawMoney, 1500000);
@@ -23304,6 +24112,13 @@ function _normalizeSaveData(){
     try {
       addNews('📢 アパート経営の更新：募集賃料が参考賃料より高いと、入居申込が届きにくくなります。部屋の傷みや退去後の原状回復も加わりました。');
       addStory('アパート経営に変更がありました。\n・入居申込の届きやすさは、募集賃料と「参考賃料」の差で変わります（物件タブの募集画面で確認できます）。\n・現在の契約・募集中の賃料は変えていません。\n・退去後は、原状回復を手配してから次の募集を始めます。', 'normal');
+    } catch(_e){}
+  }
+  if(!G._aptRentRuleNoticed && G.started && G.buildings){
+    G._aptRentRuleNoticed = true;
+    try {
+      addNews('📢 家賃のルールが変わりました：募集賃料の上限は参考賃料の1.35倍、値上げは入居から1年後です。いま住んでいる方の契約は変わりません。');
+      addStory('家賃のルールが変わりました。\n・参考賃料より高い家賃で入居・値上げすると、満足度が下がりやすく、家賃の負担を理由に退去されることがあります。\n・値上げは、入居または前回の値上げから1年後にできます。\n・いま住んでいる方と、募集中の賃料は変えていません。', 'normal');
     } catch(_e){}
   }
   G.staffUnavailableToday   ||= [];
