@@ -4992,13 +4992,7 @@ function advanceDay(){
   try { checkDiscovery(); } catch(e){ console.error('[advanceDay] checkDiscovery:', e); }
 
   // ─── 後日談メール配信（通常パス） ───
-  G.pendingFollowUps = G.pendingFollowUps || [];
-  if(G.pendingFollowUps.length > 0){
-    const _nowFU = (G.year-1)*360 + (G.month-1)*30 + G.day;
-    const _dueFU = G.pendingFollowUps.filter(f => f.triggerDay <= _nowFU);
-    G.pendingFollowUps = G.pendingFollowUps.filter(f => f.triggerDay > _nowFU);
-    _dueFU.forEach(f => showFollowUpModal(f));
-  }
+  _deliverFollowUps();
 
   updateHeader();
   if(!G._isMonthEnd) showDayFlash();
@@ -16215,24 +16209,30 @@ function _advanceDayCore(){
   if(Math.random()<0.20 && !G.activeEvent) tryFireEvent();
 
   // ─── 後日談メール配信 ───
-  const nowDay2 = (G.year-1)*360 + (G.month-1)*30 + G.day;
-  if(G.pendingFollowUps && G.pendingFollowUps.length > 0){
-    const due = G.pendingFollowUps.filter(f => f.triggerDay <= nowDay2);
-    G.pendingFollowUps = G.pendingFollowUps.filter(f => f.triggerDay > nowDay2);
-    due.forEach(f => showFollowUpModal(f));
-  }
+  _deliverFollowUps();
 
   updateHeader(); renderTab();
   saveGame();
 }
 
+// 届いた後日談は、読んで閉じるまで G.pendingFollowUps に残す(上書き・再読み込みで未読のまま消えないように)
+let _followUpShown = null;   // いま画面に出している後日談
+let _followUpTimer = null;
+function _deliverFollowUps(){
+  clearTimeout(_followUpTimer);
+  if(!G.started) return;
+  G.pendingFollowUps = G.pendingFollowUps || [];
+  const today = (G.year-1)*360 + (G.month-1)*30 + G.day;
+  const due = G.pendingFollowUps.filter(f => f.triggerDay <= today);
+  if(!due.length) return;
+  _followUpTimer = setTimeout(_deliverFollowUps, 400);   // 読み終えるまで見守る
+  // 月末処理や別のお知らせが出ている間は待つ
+  if(G.processingMonthly || (G.activeEvent && !G.activeEvent._followUp) || _isModalShown()) return;
+  due.slice(1).forEach(f => { f.triggerDay = today + 1; });   // 後日談は1日1件。残りは翌日
+  showFollowUpModal(due[0]);
+}
+
 function showFollowUpModal(f){
-  // 複数の後日談が重なるなら最初の1件だけ即時表示、残りはキューに戻す
-  if(G.activeEvent) {
-    G.pendingFollowUps = G.pendingFollowUps || [];
-    G.pendingFollowUps.unshift({ ...f, triggerDay: (G.year-1)*360+(G.month-1)*30+G.day+1 });
-    return;
-  }
   const body = document.getElementById('event-modal-body');
   body.innerHTML = `
     <div style="position:relative">
@@ -16247,17 +16247,21 @@ function showFollowUpModal(f){
   `;
   document.getElementById('event-modal').style.display = 'flex';
   _updateAdvFixed();
-  G.activeEvent = { _followUp: true, _followUpEffects: f.effects || null,
-    _followUpStoreName: f.storeName || null,
-    _followUpData: { charTarget: f.charTarget || null, charNoteText: f.charNoteText || null } };
+  _followUpShown = f;
+  G.activeEvent = { _followUp: true };
 }
 
 function closeFollowUp(){
-  const _fuData = G.activeEvent && G.activeEvent._followUpData;
-  const _fx = G.activeEvent && G.activeEvent._followUpEffects;
-  const _fuStoreName = G.activeEvent && G.activeEvent._followUpStoreName || null;
+  const f = _followUpShown;
+  _followUpShown = null;
   document.getElementById('event-modal').style.display = 'none';
   G.activeEvent = null;
+  const i = (G.pendingFollowUps||[]).indexOf(f);
+  if(i < 0){ renderTab(); return; }   // 効果は1回だけ
+  G.pendingFollowUps.splice(i, 1);
+  const _fuData = { charTarget: f.charTarget || null, charNoteText: f.charNoteText || null };
+  const _fx = f.effects || null;
+  const _fuStoreName = f.storeName || null;
   // 後日談をご縁ノートに保存
   if(_fuData && _fuData.charTarget && _fuData.charNoteText){
     G.characters = G.characters || {};
@@ -16298,6 +16302,7 @@ function closeFollowUp(){
     }
   }
   renderTab();
+  saveGame();
 }
 
 function tryFireEvent(){
@@ -16767,6 +16772,7 @@ function dismissEventModal(){
   document.getElementById('event-modal').style.display='none';
   G.activeEvent = null;
   renderTab();
+  if(G.processingMonthly) _afterIssueCard();   // 月末の経営課題を「✕」で閉じた場合も次へ進む(進まないと日送りできなくなる)
 }
 
 function _showApHintModal(){
@@ -17587,18 +17593,22 @@ function chooseEvent(idx, useFatigue){
   updateHeader(); renderTab();
 
   // 経営課題カード後に来月チャレンジを表示
-  if(G._pendingChallenge){
-    G._pendingChallenge = false;
-    if(G.currentChallenge){
-      if(G.autoTesting){ showMonthlyChallengeModal(G.currentChallenge); }
-      else { setTimeout(()=>showMonthlyChallengeModal(G.currentChallenge), 400); }
-    } else {
-      // チャレンジなし → 月末処理チェーン完了、ロック解除
-      console.log('[chooseEvent] no challenge → release monthly lock');
-      G.processingMonthly = false;
-      G.isAdvancingDay = false;
-      hideLoadingOverlay();
-    }
+  _afterIssueCard();
+}
+
+// 経営課題カードを閉じた後(選択肢を選んでも「✕」でも)の続き: 来月の目標を表示する。目標がなければ月末処理を終える
+function _afterIssueCard(){
+  if(!G._pendingChallenge) return;
+  G._pendingChallenge = false;
+  if(G.currentChallenge){
+    if(G.autoTesting){ showMonthlyChallengeModal(G.currentChallenge); }
+    else { setTimeout(()=>showMonthlyChallengeModal(G.currentChallenge), 400); }
+  } else {
+    // チャレンジなし → 月末処理チェーン完了、ロック解除
+    console.log('[afterIssueCard] no challenge → release monthly lock');
+    G.processingMonthly = false;
+    G.isAdvancingDay = false;
+    hideLoadingOverlay();
   }
 }
 
@@ -20760,6 +20770,10 @@ function _isModalOpen(){
   // G.activeEvent は「待機中」状態でも true になるため単独では判定しない。
   // 実際にモーダルが表示中かどうかは DOM の display:flex で判断する。
   if(G.isAdvancingDay || G.processingMonthly) return true;
+  return _isModalShown();
+}
+
+function _isModalShown(){
   // apLowWarningModal は情報通知（blocking操作なし）のため除外。固定CTAを消さない。
   const IDS = ['event-modal','tut-modal','action-modal',
     'goen-modal','tutOpenStoreComplete','tutRecruitComplete','_ms-modal'];
@@ -22722,7 +22736,7 @@ function renderFinance(){
 }
 
 // ─────────── ANALYTICS ───────────
-const GAME_VERSION = 'v1.4.0'; // ← バージョン更新時はここだけ変える
+const GAME_VERSION = 'v1.4.1'; // ← バージョン更新時はここだけ変える
 
 // GASのウェブアプリURLをここに設定（空欄ならconsole出力のみ）
 const GAS_URL = 'https://script.google.com/macros/s/AKfycbxM8XA5eI_-DMsLW8iqRnFcu5afp_5c5V7Ltz-PhX4_7pHK4_eXJLO1kgZWudUXApPH/exec';
@@ -24341,6 +24355,7 @@ function continueGame(key){
     renderTab();
     showSaveRestoredBanner();
     startBgm();
+    _deliverFollowUps();
     // 既存セーブ読み込み時のみ「おかえり！」を表示
     setTimeout(()=>{ notify('🍚 おかえり！ホームの「翌日へ進む」でゲームを進めてね','gold'); }, 600);
   } else {
